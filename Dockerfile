@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Build with the checksum-verified distribution/container directory as context.
-FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 RUN apk add --no-cache --upgrade 'zlib>=1.3.2-r1' \
     && installed="$(apk list --installed zlib | cut -d ' ' -f 1)" \
     && case "$(apk version -t "${installed#zlib-}" 1.3.2-r1)" in \
