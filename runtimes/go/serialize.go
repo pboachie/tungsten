@@ -357,6 +357,7 @@ type multipartPart struct {
 	data        []byte
 	filename    string
 	contentType string
+	headers     []PartHeader
 }
 
 // payload is what goes on the wire.
@@ -458,6 +459,29 @@ func binaryDisplay(n int, media string) string {
 	return fmt.Sprintf("<%d bytes of %s>", n, media)
 }
 
+// partHeaders is the declared headers of one multipart field's parts; false
+// when one could not be written as a header line. Content-Disposition and
+// Content-Type are the part's own and never come from here.
+func partHeaders(parts []PartDescriptor, field string) ([]PartHeader, bool) {
+	var headers []PartHeader
+	for _, part := range parts {
+		if part.Name != field {
+			continue
+		}
+		for _, h := range part.Headers {
+			if strings.EqualFold(h.Name, "Content-Disposition") || strings.EqualFold(h.Name, "Content-Type") {
+				continue
+			}
+			if !validHeaderName(h.Name) || !validHeaderValue(h.Value) {
+				return nil, false
+			}
+			headers = append(headers, h)
+		}
+		break
+	}
+	return headers, true
+}
+
 // encodeBody encodes the value per the body descriptor.
 func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encodedBody, *serializationError) {
 	if !has {
@@ -515,6 +539,10 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 			}
 			essence, _, _ := strings.Cut(declared, ";")
 			declaredJSON := declared != "" && isJSONMedia(strings.ToLower(strings.TrimSpace(essence)))
+			headers, valid := partHeaders(d.Parts, k)
+			if !valid {
+				return encodedBody{}, &serializationError{parameter, "multipart part headers with valid names and values", v}
+			}
 			for _, x := range list {
 				if bin, ok := BinaryOf(x); ok {
 					ct := bin.ContentType
@@ -532,23 +560,23 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 					if !validMediaType(ct) {
 						return encodedBody{}, &serializationError{parameter, "multipart file content types that are valid media types", v}
 					}
-					parts = append(parts, multipartPart{name: k, kind: partFile, data: bin.Data, filename: name, contentType: ct})
+					parts = append(parts, multipartPart{name: k, kind: partFile, data: bin.Data, filename: name, contentType: ct, headers: headers})
 				} else if _, isObj := x.(*Object); isObj {
 					ct := "application/json"
 					if declaredJSON {
 						ct = declared
 					}
-					parts = append(parts, multipartPart{name: k, kind: partJSON, text: JSONText(x), contentType: ct})
+					parts = append(parts, multipartPart{name: k, kind: partJSON, text: JSONText(x), contentType: ct, headers: headers})
 					shown = append(shown, x)
 				} else if declared != "" {
 					text := scalar(x)
 					if declaredJSON {
 						text = JSONText(x)
 					}
-					parts = append(parts, multipartPart{name: k, kind: partJSON, text: text, contentType: declared})
+					parts = append(parts, multipartPart{name: k, kind: partJSON, text: text, contentType: declared, headers: headers})
 					shown = append(shown, scalar(x))
 				} else {
-					parts = append(parts, multipartPart{name: k, kind: partText, text: scalar(x)})
+					parts = append(parts, multipartPart{name: k, kind: partText, text: scalar(x), headers: headers})
 					shown = append(shown, scalar(x))
 				}
 			}

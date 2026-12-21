@@ -85,6 +85,14 @@ public record OperationDescriptor(
     public record MergedField(String arg, String wire) {}
 
     /**
+     * A header with a fixed value on a multipart part.
+     *
+     * @param name the header name
+     * @param value the header value
+     */
+    public record PartHeader(String name, String value) {}
+
+    /**
      * The request body: with {@code arg} set the whole body is that argument, otherwise a JSON
      * object of the merged fields.
      *
@@ -95,6 +103,8 @@ public record OperationDescriptor(
      * @param arg the argument holding the whole body, or null
      * @param partContentTypes the media type each multipart field is sent with (OpenAPI
      *     {@code encoding}), by wire name; a file part's own media type wins
+     * @param partHeaders the fixed headers sent on each part of a multipart field (OpenAPI
+     *     {@code encoding}), by wire name
      */
     public record Body(
             String mediaType,
@@ -102,7 +112,28 @@ public record OperationDescriptor(
             boolean required,
             List<MergedField> fields,
             String arg,
-            Map<String, String> partContentTypes) {
+            Map<String, String> partContentTypes,
+            Map<String, List<PartHeader>> partHeaders) {
+        /**
+         * A body without declared part headers.
+         *
+         * @param mediaType the media type
+         * @param encoding json, form, multipart, bytes or text
+         * @param required whether a body must be sent
+         * @param fields the merged fields
+         * @param arg the argument holding the whole body, or null
+         * @param partContentTypes the media type each multipart field is sent with, by wire name
+         */
+        public Body(
+                String mediaType,
+                String encoding,
+                boolean required,
+                List<MergedField> fields,
+                String arg,
+                Map<String, String> partContentTypes) {
+            this(mediaType, encoding, required, fields, arg, partContentTypes, Map.of());
+        }
+
         /**
          * A body without declared part encodings.
          *

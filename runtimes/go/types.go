@@ -285,10 +285,17 @@ type BodyDescriptor struct {
 
 // PartDescriptor is the declared encoding of one multipart field:
 // ContentType is the media type each part of the field is sent with, unless
-// a file part carries its own.
+// a file part carries its own, and Headers are sent on each part.
 type PartDescriptor struct {
 	Name        string
 	ContentType string
+	Headers     []PartHeader
+}
+
+// PartHeader is a header with a fixed value on a multipart part.
+type PartHeader struct {
+	Name  string
+	Value string
 }
 
 // StatusMatch matches a response status.

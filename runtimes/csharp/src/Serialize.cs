@@ -30,7 +30,7 @@ internal enum PartKind
     File,
 }
 
-internal sealed record MultipartPart(string Name, PartKind Kind, string Text, byte[] Data, string Filename, string ContentType);
+internal sealed record MultipartPart(string Name, PartKind Kind, string Text, byte[] Data, string Filename, string ContentType, IReadOnlyList<KeyValuePair<string, string>> Headers);
 
 /// <summary>What goes on the wire.</summary>
 internal sealed record Payload
@@ -430,6 +430,33 @@ internal static class Serialize
     private static string BinaryDisplay(int n, string? media) =>
         string.IsNullOrEmpty(media) ? $"<{n} bytes>" : $"<{n} bytes of {media}>";
 
+    /// <summary>
+    /// The declared headers of one multipart field's parts. Content-Disposition and Content-Type are
+    /// the part's own and never come from here.
+    /// </summary>
+    private static List<KeyValuePair<string, string>> PartHeaders(BodyDescriptor? d, string field, string parameter, JsonNode? v)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        if (d is null || !d.PartHeaders.TryGetValue(field, out var declared))
+        {
+            return headers;
+        }
+        foreach (var h in declared)
+        {
+            if (h.Key.Equals("content-disposition", StringComparison.OrdinalIgnoreCase)
+                || h.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!ValidHeaderName(h.Key) || !ValidHeaderValue(h.Value))
+            {
+                throw new SerializationError(parameter, "multipart part headers with valid names and values", v);
+            }
+            headers.Add(h);
+        }
+        return headers;
+    }
+
     /// <summary>Encodes the value per the body descriptor.</summary>
     internal static EncodedBody Body(BodyDescriptor? d, JsonNode? v, bool has, Func<JsonNode?, JsonNode?> redact)
     {
@@ -474,6 +501,7 @@ internal static class Serialize
                         string? declared = d is not null && d.PartContentTypes.TryGetValue(kv.Key, out var dt) ? dt : null;
                         bool declaredJson = declared is not null
                             && Envelope.IsJsonMedia(declared.Split(';', 2)[0].Trim().ToLowerInvariant());
+                        var headers = PartHeaders(d, kv.Key, parameter, v);
                         foreach (var x in list)
                         {
                             if (Binary.TryFrom(x, out var bin))
@@ -485,21 +513,21 @@ internal static class Serialize
 
                                 var own = bin.ContentType ?? declared;
                                 shown.Add((JsonNode?)JsonValue.Create(BinaryDisplay(bin.Data.Length, own)));
-                                parts.Add(new MultipartPart(kv.Key, PartKind.File, "", bin.Data, bin.Filename ?? kv.Key, own ?? "application/octet-stream"));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.File, "", bin.Data, bin.Filename ?? kv.Key, own ?? "application/octet-stream", headers));
                             }
                             else if (x is JsonObject)
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, Json.Text(x), System.Array.Empty<byte>(), "", declaredJson ? declared! : "application/json"));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, Json.Text(x), System.Array.Empty<byte>(), "", declaredJson ? declared! : "application/json", headers));
                                 Json.Add(shown, x);
                             }
                             else if (declared is not null)
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, declaredJson ? Json.Text(x) : Util.Scalar(x), System.Array.Empty<byte>(), "", declared));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, declaredJson ? Json.Text(x) : Util.Scalar(x), System.Array.Empty<byte>(), "", declared, headers));
                                 shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
                             }
                             else
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Text, Util.Scalar(x), System.Array.Empty<byte>(), "", ""));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Text, Util.Scalar(x), System.Array.Empty<byte>(), "", "", headers));
                                 shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
                             }
                         }

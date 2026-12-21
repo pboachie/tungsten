@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/textproto"
 	"regexp"
 	"strconv"
 	"strings"
@@ -246,38 +245,33 @@ func failureDetail(err error, sent bool) string {
 	return strings.Join(codes, ", ")
 }
 
-func multipartBody(parts []multipartPart) ([]byte, string, error) {
+// multipartBody writes the parts itself: multipart.Writer would sort the
+// declared part headers.
+func multipartBody(parts []multipartPart) ([]byte, string) {
 	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
+	w := multipart.NewWriter(io.Discard)
 	for _, p := range parts {
-		h := textproto.MIMEHeader{}
-		switch p.kind {
-		case partFile:
-			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeQuotes(p.name), escapeQuotes(p.filename)))
-			h.Set("Content-Type", p.contentType)
-		case partJSON:
-			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"`, escapeQuotes(p.name)))
-			h.Set("Content-Type", p.contentType)
-		default:
-			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"`, escapeQuotes(p.name)))
-		}
-		part, err := w.CreatePart(h)
-		if err != nil {
-			return nil, "", err
-		}
+		fmt.Fprintf(&buf, "--%s\r\nContent-Disposition: form-data; name=\"%s\"", w.Boundary(), escapeQuotes(p.name))
 		if p.kind == partFile {
-			_, err = part.Write(p.data)
+			fmt.Fprintf(&buf, "; filename=\"%s\"", escapeQuotes(p.filename))
+		}
+		buf.WriteString("\r\n")
+		if p.kind != partText {
+			fmt.Fprintf(&buf, "Content-Type: %s\r\n", p.contentType)
+		}
+		for _, h := range p.headers {
+			fmt.Fprintf(&buf, "%s: %s\r\n", h.Name, h.Value)
+		}
+		buf.WriteString("\r\n")
+		if p.kind == partFile {
+			buf.Write(p.data)
 		} else {
-			_, err = io.WriteString(part, p.text)
+			buf.WriteString(p.text)
 		}
-		if err != nil {
-			return nil, "", err
-		}
+		buf.WriteString("\r\n")
 	}
-	if err := w.Close(); err != nil {
-		return nil, "", err
-	}
-	return buf.Bytes(), w.FormDataContentType(), nil
+	fmt.Fprintf(&buf, "--%s--\r\n", w.Boundary())
+	return buf.Bytes(), w.FormDataContentType()
 }
 
 var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "%0D", "\n", "%0A")
@@ -291,10 +285,7 @@ func attempt(ctx context.Context, client *http.Client, req attemptRequest) attem
 	switch {
 	case req.body == nil || req.body.empty:
 	case req.body.isParts:
-		data, ct, err := multipartBody(req.body.multipart)
-		if err != nil {
-			return attemptOutcome{kind: outcomeNotSent, detail: "INVALID_BODY"}
-		}
+		data, ct := multipartBody(req.body.multipart)
 		body, contentType = bytes.NewReader(data), ct
 	default:
 		body = bytes.NewReader(req.body.bytes)
