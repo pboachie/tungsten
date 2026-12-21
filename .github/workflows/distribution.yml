@@ -24,7 +24,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.repository == 'pboachie/tungsten' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v')))
+    # The release run's own conclusion is not required: one failed registry
+    # upload would otherwise leave the container unpublished. The published
+    # release, its checksums and its attestations are the trust gate below.
+    if: github.repository == 'pboachie/tungsten' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -42,8 +45,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Find the published release
+        id: release
+        run: |
+          set -eu
+          # A release run that failed before publication leaves nothing to
+          # distribute. Only a definite 404 means that; other errors fail.
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && ! gh api "repos/$GH_REPO/releases/tags/$TAG" --silent 2> release-lookup.txt; then
+            if ! grep -q 'HTTP 404' release-lookup.txt; then
+              cat release-lookup.txt >&2
+              exit 1
+            fi
+            echo "::notice::$TAG has no published release; nothing to distribute"
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Verify the release ref and prepare manifests
         id: plan
+        if: steps.release.outputs.published == 'true'
         run: |
           set -eu
           python3 -c 'import os,re; assert re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", os.environ["TAG"]), "invalid release tag"'
@@ -90,6 +110,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if [ "$DRY_RUN" = true ]; then echo 'publish=false' >> "$GITHUB_OUTPUT"; else echo 'publish=true' >> "$GITHUB_OUTPUT"; fi
       - name: Build both container architectures and smoke test amd64
+        if: steps.release.outputs.published == 'true'
         run: |
           set -eu
           # The pinned package upgrade runs target-architecture apk binaries.
@@ -103,6 +124,7 @@ jobs:
           ruby -c distribution/tungsten.rb
           cd distribution && sha256sum --check DISTRIBUTION_SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.release.outputs.published == 'true'
         with:
           name: distribution
           path: |
@@ -141,6 +163,11 @@ jobs:
           docker buildx create --use --name tungsten-distribution-publish
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           image=ghcr.io/pboachie/tungsten
+          # A re-run of the release must not replace an image people already use.
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && docker buildx imagetools inspect "$image:${TAG#v}" > /dev/null 2>&1; then
+            echo "::notice::$image:${TAG#v} is already published"
+            exit 0
+          fi
           set -- --tag "$image:${TAG#v}"
           # `latest` follows the newest published stable release only: TAG must
           # itself be a published, non-prerelease release with a plain version
@@ -159,6 +186,7 @@ jobs:
           digest=$(python3 -c 'import json,os,re; d=json.load(open(os.environ["RUNNER_TEMP"]+"/build-metadata.json"))["containerimage.digest"]; assert re.fullmatch(r"sha256:[0-9a-f]{64}", d), "unexpected image digest"; print(d)')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Attest the container image
+        if: steps.publish.outputs.digest != ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/pboachie/tungsten

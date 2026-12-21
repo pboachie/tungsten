@@ -18,7 +18,7 @@
 //! | `sdk_module` | import name of the generated Python SDK | the `python` target's `module` |
 //! | `sdk_version` | the SDK version required (`==`) | the `python` target's `version`, else `0.1.0` |
 //! | `sdk_path` | the SDK from a local path (a uv path source) | |
-//! | `runtime` | `tungsten-mcp` version specifier | `>=0.1.3,<0.2.0` |
+//! | `runtime` | `tungsten-mcp` version specifier | `>=0.2.0,<0.3.0` |
 //! | `runtime_path` | `tungsten-mcp` from a local path (a uv path source) | |
 //! | `sdk_runtime_path` | `tungsten-runtime` from a local path (a uv path source) | |
 //! | `webmcp` | also generate `<module>/webmcp.py`, an experimental ASGI dispatch app backing browser WebMCP tools | `false` |
@@ -37,7 +37,7 @@ use crate::env::{self, Credentials};
 use crate::manifest::{self, McpManifest, ToolKind};
 
 /// Default version specifier of the `tungsten-mcp` runtime.
-pub const DEFAULT_RUNTIME: &str = ">=0.1.4,<0.2.0";
+pub const DEFAULT_RUNTIME: &str = ">=0.2.0,<0.3.0";
 
 /// Emits the experimental `mcp-python` target.
 #[derive(Debug, Clone, Copy, Default)]

@@ -34,8 +34,14 @@ steps:
     commands:
       - test "$CI_REPO" = pboachie/tungsten
       - test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+      # The same rule as release.yml: on main, or the exact head of release/X.Y.Z.
       - git fetch origin main
-      - git merge-base --is-ancestor HEAD FETCH_HEAD
+      - |
+        if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+          version="$${CI_COMMIT_TAG#v}"
+          git fetch origin "refs/heads/release/$${version%%-*}"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+        fi
       - node .github/scripts/check-release-version.mjs
       # 20 minutes matches the GitHub-side npm-artifacts job budget: this
       # worker is CPU-limited, and a step killed here turns a queued release

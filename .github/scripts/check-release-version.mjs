@@ -34,6 +34,8 @@ for (const pkg of ["ts", "mcp", "webmcp"]) {
   const lock = JSON.parse(read(`runtimes/${pkg}/package-lock.json`));
   expect(`${pkg} lock root`, lock.version);
   expect(`${pkg} lock package`, lock.packages[""].version);
+  // An adapter whose peer range excludes this release cannot be installed beside its runtime.
+  if (pkg !== "ts") assert.equal(manifest.peerDependencies?.["@elysra/tungsten-runtime"], `^${version}`, `${path}: runtime peer range mismatch`);
 }
 expect("Python manifest", tomlVersion("runtimes/python/pyproject.toml", "project"));
 expect("Python MCP manifest", tomlVersion("runtimes/mcp-python/pyproject.toml", "project"));
@@ -53,6 +55,33 @@ expect("Kotlin coroutines Maven Kotlin layer dependency", capture("runtimes/kotl
 expect("Kotlin coroutines Maven Java runtime dependency", capture("runtimes/kotlin/coroutines/pom.xml", /<artifactId>tungsten-runtime<\/artifactId>\s*<version>([^<]+)<\/version>/));
 expect("Dart manifest", capture("runtimes/dart/pubspec.yaml", /^version:\s*(\S+)/m));
 expect("Go emitter default", capture("emitters/go/main.go", /const defaultRuntimeVersion\s*=\s*"v([^"]+)"/));
+
+for (const path of ["runtimes/java/pom.xml", "runtimes/kotlin/pom.xml", "runtimes/kotlin/coroutines/pom.xml"]) {
+  assert.equal(capture(path, /<tag>([^<]+)<\/tag>/), `v${version}`, `${path}: scm tag mismatch`);
+}
+expect("Rust runtime dependency", capture("runtimes/rust/Cargo.toml", /^tungsten-runtime\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"/m));
+
+// Generated packages must default to the runtimes published with this compiler. An older floor
+// resolves to a runtime without the capabilities the generated code uses.
+const nextMinor = version.replace(/^(\d+)\.(\d+)\..*$/, (_, major, minor) => `${major}.${Number(minor) + 1}.0`);
+const pythonRange = `>=${version},<${nextMinor}`;
+const defaults = "crates/tungsten-config/src/option_fields.rs";
+const options = "crates/tungsten-config/src/target_options.rs";
+for (const [path, pattern, wanted] of [
+  [defaults, /CSHARP_RUNTIME: &str = "([^"]+)"/, version],
+  [defaults, /FSHARP_RUNTIME: &str = "([^"]+)"/, version],
+  [defaults, /JAVA_RUNTIME: &str = "([^"]+)"/, version],
+  [defaults, /KOTLIN_RUNTIME: &str = "([^"]+)"/, version],
+  [defaults, /DART_RUNTIME_CONSTRAINT: &str = "([^"]+)"/, `^${version}`],
+  [defaults, /RUBY_RUNTIME_REQUIREMENT: &str = "([^"]+)"/, `~> ${version}`],
+  [defaults, /NPM_RUNTIME_RANGE: &str = "([^"]+)"/, `^${version}`],
+  [options, /TYPESCRIPT_RUNTIME_RANGE: &str = "([^"]+)"/, `^${version}`],
+  [options, /PYTHON_RUNTIME_SPEC: &str = "([^"]+)"/, pythonRange],
+  [options, /RUST_RUNTIME_REQ: &str = "([^"]+)"/, version],
+  ["crates/tungsten-emit/src/tool_catalog/package.rs", /runtime_range\.unwrap_or_else\(\|\| "([^"]+)"/, `^${version}`],
+  ["crates/tungsten-cli/src/commands/init_setup_python.rs", /"tungsten-runtime([^"]+)"/, pythonRange],
+  ["runtimes/mcp-python/pyproject.toml", /"tungsten-runtime([^"]+)"/, pythonRange],
+]) assert.equal(capture(path, pattern), wanted, `${path}: default runtime does not match release ${version}`);
 
 // Identity headers must describe the same runtime as the package metadata.
 for (const [path, pattern] of [

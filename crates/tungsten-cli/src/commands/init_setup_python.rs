@@ -99,7 +99,7 @@ pub(super) fn build(directory: &Path, runtime: Option<&Path>) -> Result<(), Stri
                 "install",
                 "--disable-pip-version-check",
                 "--only-binary=:all:",
-                "tungsten-runtime>=0.1.0,<0.2.0",
+                "tungsten-runtime>=0.2.0,<0.3.0",
             ],
             directory,
             Duration::from_secs(180),

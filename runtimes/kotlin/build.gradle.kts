@@ -13,10 +13,10 @@ plugins {
 }
 
 group = "io.github.pboachie.tungsten"
-version = "0.1.6"
+version = "0.2.0"
 
 dependencies {
-    api("io.github.pboachie.tungsten:tungsten-runtime:0.1.6")
+    api("io.github.pboachie.tungsten:tungsten-runtime:0.2.0")
 }
 
 java {
