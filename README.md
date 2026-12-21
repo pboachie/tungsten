@@ -1009,7 +1009,9 @@ Version 1 limits each file to 1 MiB, 256 programs, 256 call assertions, 256
 effect assertions, 10,000 programmed calls and at most 10,000 expected total calls. Timeout/stall injection
 holds cannot exceed 30 seconds. These are input limits, not an overall run
 deadline. Keep scenarios synthetic: bodies and headers are served as written,
-and the separate `/__tungsten/calls` endpoint still exposes recorded data.
+and the separate `/__tungsten/calls` endpoint still exposes recorded data. The
+`/__tungsten/` endpoints answer 403 to a request whose `Host` or `Origin` is not
+`localhost` or a loopback address.
 Stop the server with Ctrl-C or close its stdin when done. Existing
 `POST /__tungsten/reset` clears responses, recordings and scenario assertions;
 restart with the same file to rerun it. Without a loaded scenario the assertion

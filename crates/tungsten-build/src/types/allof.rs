@@ -35,7 +35,11 @@
 //!
 //! Referenced members that are already built reuse their shape instead of
 //! being converted again, and a member referenced twice counts once, so
-//! flattening stays linear in the number of schemas.
+//! flattening converts each schema once. The fields copied into flattened
+//! records have a budget per project ([`MAX_FLATTENED_FIELDS`]); past it the
+//! remaining `allOf` schemas are treated as any (TG0105, reported once).
+
+use std::collections::HashMap;
 
 use serde_json::Value;
 use tungsten_core::Diagnostic;
@@ -44,7 +48,7 @@ use tungsten_openapi::RefTarget;
 
 use super::convert::{FieldAt, presence, split_presence, union_members};
 use super::schema::{self, JsonType, Object};
-use super::{At, Body, Conv, Resolved, State, TypeBuilder, child, names};
+use super::{At, Body, Conv, MAX_FLATTENED_FIELDS, Resolved, State, TypeBuilder, child, names};
 
 /// How deep `same_type` compares inline shapes.
 const MAX_COMPARE_DEPTH: usize = 16;
@@ -225,10 +229,18 @@ impl<'a> TypeBuilder<'a> {
         members: Vec<Member>,
         hint: &[String],
     ) -> Conv {
+        if self.flattened_fields > MAX_FLATTENED_FIELDS {
+            return Conv::shape(Shape::Any);
+        }
         let mut parts = vec![];
         for (i, m) in members.iter().enumerate() {
             match self.member_parts(ns, target, m, hint, target) {
-                Some(p) => parts.push(p),
+                Some(p) => {
+                    if !self.charge_fields(p.fields.len(), target) {
+                        return Conv::shape(Shape::Any);
+                    }
+                    parts.push(p);
+                }
                 None => {
                     let reason = format!("member {} is not an object schema", i + 1);
                     return self.intersection(ns, target, &members, hint, &reason);
@@ -237,15 +249,19 @@ impl<'a> TypeBuilder<'a> {
         }
         let nullable = parts.iter().all(|p| p.nullable);
         let mut fields: Vec<Field> = vec![];
+        let mut by_wire: HashMap<String, usize> = HashMap::new();
         let mut closed = false;
         let mut typed = None;
         for p in parts {
             for f in p.fields {
-                match fields.iter_mut().find(|g| g.wire_name == f.wire_name) {
-                    None => fields.push(f),
-                    Some(g) => {
+                match by_wire.get(&f.wire_name) {
+                    None => {
+                        by_wire.insert(f.wire_name.clone(), fields.len());
+                        fields.push(f);
+                    }
+                    Some(&at) => {
                         let wire = f.wire_name.clone();
-                        if !self.merge_field(g, f) {
+                        if !self.merge_field(&mut fields[at], f) {
                             let reason = format!(
                                 "property `{wire}` has different types in different members"
                             );
@@ -281,6 +297,28 @@ impl<'a> TypeBuilder<'a> {
             }),
             nullable,
         }
+    }
+
+    /// Charge fields copied for the `allOf` schema at `target` to the
+    /// project's budget. False when it is used up: TG0105 at the schema that
+    /// did, nothing at those after it or waiting for it.
+    fn charge_fields(&mut self, count: usize, target: &RefTarget) -> bool {
+        if self.flattened_fields > MAX_FLATTENED_FIELDS {
+            return false;
+        }
+        self.flattened_fields += count;
+        if self.flattened_fields <= MAX_FLATTENED_FIELDS {
+            return true;
+        }
+        let message = format!(
+            "flattening `allOf` copies more than {MAX_FLATTENED_FIELDS} fields in this project; this type, and every `allOf` still to be flattened, is treated as any"
+        );
+        self.report(
+            Diagnostic::error("TG0105", message)
+                .with_help("shorten the chain of schemas that each extend the next one"),
+            &target.doc_pointer(),
+        );
+        false
     }
 
     /// Merge `f` into `g` (same wire name). False when the types conflict.
