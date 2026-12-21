@@ -9,6 +9,7 @@ import datetime as dt
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import cast
 from urllib.parse import quote
 
 import httpx
@@ -270,6 +271,19 @@ def form_text(pairs: Sequence[tuple[str, str]]) -> str:
     return "&".join(f"{form_enc(k)}={form_enc(v)}" for k, v in pairs)
 
 
+def form_display(pairs: Sequence[tuple[str, str]]) -> dict[str, object]:
+    """The form a preview shows: a field sent once as its text, a repeated one
+    as the list of its texts in the order they are sent."""
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        seen = out.get(k)
+        if isinstance(seen, list):
+            cast(list[object], seen).append(v)
+        else:
+            out[k] = v if k not in out else [seen, v]
+    return out
+
+
 def _binary_display(value: bytes | bytearray | memoryview | FilePart, media_type: str) -> str:
     return f"<{binary_size(value)} bytes{f' of {media_type}' if media_type else ''}>"
 
@@ -326,7 +340,7 @@ def encode_body(
     if encoding == "form":
         pairs = form_pairs(value, parameter)
         text = form_text(pairs)
-        raw = dict(pairs)
+        raw = form_display(pairs)
         return EncodedBody(text.encode("ascii"), media_type, redact_display(raw), raw, text)
     if encoding == "multipart":
         if not is_record(value):
@@ -468,8 +482,9 @@ def display_form(display: object) -> bytes:
     if not is_record(display):
         return b""
     pairs: list[tuple[str, str]] = []
-    for k, v in display.items():
-        pairs.append((k, v if isinstance(v, str) else json_text(v) if _present(v) else "null"))
+    for k, shown in display.items():
+        for v in shown if is_array(shown) else [shown]:
+            pairs.append((k, v if isinstance(v, str) else json_text(v) if _present(v) else "null"))
     return form_text(pairs).encode("ascii")
 
 

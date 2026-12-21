@@ -40,6 +40,8 @@ class AttemptRequest:
     idle_ms: float | None = None
     deadline_ms: float | None = None
     max_response_bytes: int | None = None
+    #: The URL with its secrets redacted, for the HTTP client's request log.
+    display_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +53,8 @@ class Answered:
     body: bytes | None
     #: Why the body could not be read: the deadline or a broken connection.
     body_failure: Literal["timeout", "broken", "oversized"] | None
+    #: Decoded body bytes read, whether or not the body was complete.
+    received: int = 0
 
 
 @dataclass(frozen=True, slots=True)

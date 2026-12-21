@@ -226,7 +226,7 @@ def verify_webhook(
     after the signature and timestamp are verified: return False when the key
     was already accepted and the delivery is rejected as ``duplicate``. The
     key is the event's string ``id`` when present, otherwise
-    ``"<t>.<matched v1 signature>"``. ``parse`` is typed decoding of the parsed
+    ``"<t>.<lowercase hex SHA-256 of the body>"``. ``parse`` is typed decoding of the parsed
     JSON payload, run before ``claim``: return the typed event, or raise to
     reject the delivery as ``payload_invalid``. A payload whose arrays and
     objects nest deeper than ``MAX_WEBHOOK_JSON_DEPTH``, with a ``\\u`` escape
@@ -259,13 +259,13 @@ def verify_webhook(
         return RejectedWebhook("signature_malformed", parsed)
     t, signatures = parsed
     signed = t.encode("ascii") + b"." + raw
-    matched: bytes | None = None
+    matched = False
     for secret in keys:
         digest = hmac.new(_utf8(secret), signed, hashlib.sha256).digest()
         for signature in signatures:
-            if hmac.compare_digest(digest, signature) and matched is None:
-                matched = signature
-    if matched is None:
+            if hmac.compare_digest(digest, signature):
+                matched = True
+    if not matched:
         return RejectedWebhook("signature_mismatch", "no signature matches a configured secret")
     timestamp = int(t)
     current = int(time.time()) if now is None else now
@@ -300,7 +300,8 @@ def verify_webhook(
         except Exception:
             return RejectedWebhook("payload_invalid", "the payload does not match the event type")
     if claim is not None:
-        claimed = cast("object", claim(event_id if event_id is not None else f"{t}.{matched.hex()}"))
+        replay_key = event_id if event_id is not None else f"{t}.{hashlib.sha256(raw).hexdigest()}"
+        claimed = cast("object", claim(replay_key))
         if inspect.isawaitable(claimed):
             if inspect.iscoroutine(claimed):
                 claimed.close()

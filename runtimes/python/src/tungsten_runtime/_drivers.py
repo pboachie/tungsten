@@ -19,13 +19,15 @@ import asyncio
 import contextlib
 import errno
 import inspect
+import logging
 import socket
 import ssl
 import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal, TypeVar, cast
@@ -84,6 +86,66 @@ def _oversized_length(response: httpx.Response, maximum: int | None) -> bool:
     return len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound)
 
 
+#: The codings the runtime asks for. httpx would also ask for Brotli and
+#: Zstandard when their packages are installed; one small chunk of those can
+#: inflate far beyond any response limit.
+_ACCEPT_ENCODING = {"accept-encoding": "gzip, deflate"}
+
+
+def _refused_coding(response: httpx.Response) -> bool:
+    """Whether decoding the body could allocate far more than any limit: httpx
+    inflates a whole network chunk through every listed coding before the
+    runtime can count it, so stacked codings, and Brotli or Zstandard nobody
+    asked for, are refused unread."""
+    codings = [
+        c.lower()
+        for c in response.headers.get_list("content-encoding", split_commas=True)
+        if c.strip() and c.strip().lower() != "identity"
+    ]
+    if len(codings) != 1:
+        return len(codings) > 1
+    asked = response.request.headers.get("accept-encoding", "").lower()
+    return codings[0] in ("br", "zstd") and codings[0] not in {
+        item.split(";", 1)[0].strip() for item in asked.split(",")
+    }
+
+
+def _refused_unread(req: AttemptRequest, response: httpx.Response) -> bool:
+    """Whether an answer with a body is refused as oversized by its headers."""
+    if req.method == "HEAD" or response.status_code in (204, 205, 304):
+        return False
+    return _refused_coding(response) or _oversized_length(response, req.max_response_bytes)
+
+
+#: The redacted URL of the request the current context is sending.
+_DISPLAY_URL: ContextVar[str | None] = ContextVar("tungsten_display_url", default=None)
+
+
+class _RequestLogFilter(logging.Filter):
+    """httpx logs the URL of every request at INFO, query-string credentials
+    included. In the records of requests this runtime sends the URL is replaced
+    by its redacted form; every other record passes unchanged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        shown = _DISPLAY_URL.get()
+        args = record.args
+        if shown is not None and isinstance(args, tuple):
+            record.args = tuple(shown if isinstance(a, httpx.URL) else a for a in args)
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RequestLogFilter())
+
+
+@contextlib.contextmanager
+def _logged_as(url: str | None) -> Generator[None, None, None]:
+    token = _DISPLAY_URL.set(url)
+    try:
+        yield
+    finally:
+        _DISPLAY_URL.reset(token)
+
+
 def _no_cookies() -> CookieJar:
     """A jar that keeps nothing: ``Set-Cookie`` answers never reach later
     requests; cookies are only what the auth profile and the call say."""
@@ -95,6 +157,7 @@ def sync_http(transport: object) -> httpx.Client:
         transport=transport if isinstance(transport, httpx.BaseTransport) else None,
         follow_redirects=False,
         cookies=_no_cookies(),
+        headers=_ACCEPT_ENCODING,
         timeout=None,
     )
 
@@ -353,6 +416,7 @@ def async_http(transport: object) -> httpx.AsyncClient:
         transport=transport if isinstance(transport, httpx.AsyncBaseTransport) else None,
         follow_redirects=False,
         cookies=_no_cookies(),
+        headers=_ACCEPT_ENCODING,
         timeout=None,
     )
 
@@ -857,13 +921,14 @@ class SyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            response = self.http.send(request, stream=True)
+            with _logged_as(req.display_url):
+                response = self.http.send(request, stream=True)
         except Exception as error:
             return _send_failure(error)
         if time.monotonic() >= deadline:
             response.close()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response):
+        if _hands_over(req.stream, req.method, response) and not _refused_coding(response):
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
@@ -872,13 +937,9 @@ class SyncDriver:
         try:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
+            size = 0
             try:
-                size = 0
-                if (
-                    req.method != "HEAD"
-                    and response.status_code not in (204, 205, 304)
-                    and _oversized_length(response, maximum)
-                ):
+                if _refused_unread(req, response):
                     failure = "oversized"
                 else:
                     for chunk in response.iter_bytes():
@@ -897,7 +958,7 @@ class SyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure
+                response.status_code, _headers(response), None if failure else b"".join(chunks), failure, size
             )
         finally:
             response.close()
@@ -1098,13 +1159,14 @@ class AsyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            response = await _before_deadline(self.http.send(request, stream=True), deadline)
+            with _logged_as(req.display_url):
+                response = await _before_deadline(self.http.send(request, stream=True), deadline)
         except Exception as error:
             return _send_failure(error)
         if time.monotonic() >= deadline:
             await response.aclose()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response):
+        if _hands_over(req.stream, req.method, response) and not _refused_coding(response):
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
@@ -1114,14 +1176,12 @@ class AsyncDriver:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
 
+            size = 0
+
             async def read_body() -> Literal["oversized"] | None:
-                if (
-                    req.method != "HEAD"
-                    and response.status_code not in (204, 205, 304)
-                    and _oversized_length(response, maximum)
-                ):
+                nonlocal size
+                if _refused_unread(req, response):
                     return "oversized"
-                size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if maximum is not None and size > maximum:
@@ -1138,7 +1198,7 @@ class AsyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure
+                response.status_code, _headers(response), None if failure else b"".join(chunks), failure, size
             )
         finally:
             await response.aclose()

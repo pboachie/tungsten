@@ -76,7 +76,8 @@ are ignored). A payload whose arrays and objects nest more than 100 levels deep
 surrogate or a number outside the double range. A `str` body or secret is encoded as UTF-8 with each lone surrogate as
 U+FFFD, as TypeScript does. `claim` must be synchronous: an `async def` claim, or one
 returning an awaitable, raises `TypeError`. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. An event without an
+`id` is claimed as `<t>.<lowercase hex SHA-256 of the body>`. Unreleased 0.2.0 only.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -150,7 +151,8 @@ awaits what it returns, on the async core) before the next read. The body is bou
 between chunks (`STREAM_IDLE`) and by `deadline_ms` (`DEADLINE_EXCEEDED`).
 `max_response_bytes` applies only to error bodies of a download. A body shorter than its
 `Content-Length`, a lost connection, `close()` or a sink that raises (`SINK_FAILED`) ends it
-with an `Err`; for a mutation the failure says the call took effect. The connection and its
+with an `Err` (the length of a compressed body is not compared, and `content_length` is
+then `None`); for a mutation the failure says the call took effect. The connection and its
 scheduler capacity are held until the body ends, fails or is closed (both handles are
 context managers). A download is never retried once its answer arrived and never resumed.
 `save_to(path, overwrite=False)` writes a download to a file the caller chose: an
@@ -160,7 +162,8 @@ untouched. An existing `path` fails before any byte is read (`DESTINATION_EXISTS
 unless `overwrite` is set. The parent directory must exist; the async core writes in
 a worker thread.
 `Download.filename` is the `Content-Disposition` name reduced to a base name without
-directory parts or control characters; it never chooses a destination.
+directory parts or control characters, with every `:` replaced by `_`; it never chooses a
+destination.
 
 Stream `collect(max_bytes=..., max_ms=...)` accepts optional byte and time budgets. An
 unset budget defaults to 4 MiB or 60 seconds. The byte count uses UTF-8
@@ -198,9 +201,11 @@ Overflow closes the owned body and returns `UNEXPECTED_RESPONSE`, code
 inspect API state before retrying. The cap is separate from OAuth token-response
 and successful SSE event/collection budgets.
 
-The default HTTP stack supplies decoded bytes when it decompresses a response.
-The cap limits accepted body bytes; parsers, copies and HTTP decoders can allocate
-more. Custom transports must stream nonempty bodies and honor cancellation;
+The default HTTP stack asks for `gzip` and `deflate` and supplies decoded bytes. An
+answer with more than one content coding, or with `br` or `zstd` when the request's
+own `Accept-Encoding` did not name it, is refused unread as `RESPONSE_TOO_LARGE`:
+such a body can expand far past the cap before it is counted. The cap limits accepted
+body bytes; parsers, copies and the decoder of a single coding can allocate more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 
 Default idempotency and OAuth token state are in memory. A
@@ -260,7 +265,9 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
 API name, operation id, enumerated values, HTTP status codes, attempt numbers
 and durations: never URLs, headers, bodies, argument values, credentials,
-confirmation tokens, tenant labels or error text. The observer is called
+confirmation tokens, tenant labels or error text. The end of a `call` operation also
+carries `response_bytes`, the decoded size of the buffered body (`None` on every other
+event, and when there was no response). The observer is called
 synchronously and never awaited; one that raises never changes the call.
 `MemoryTelemetryCollector` (thread-safe) keeps the newest events up to a capacity (default 1024, at most
 65536) and counts the ones it dropped. `preview()`, `pages()` and `poll()` are reported as
@@ -284,7 +291,8 @@ runtime has no OpenTelemetry dependency, and sets error status only when
 
 No runtime ships a file-backed OAuth token store. Provide an application-owned
 token-store implementation when tokens must survive process restarts; protect
-stored credentials and avoid logging them. Registry publication and package
+stored credentials and avoid logging them. The INFO line `httpx` logs for each request
+shows this runtime's requests with credentials in the URL redacted. Registry publication and package
 availability are separate from building this source checkout.
 
 ## License
@@ -344,9 +352,15 @@ and limited to 32 owned jobs, retained until settlement.
 
 Code/refresh token responses default to 65,536 decoded bytes. Set the separate
 positive safe-integer `ClientOptions.max_oauth_token_response_bytes` for a
-provider requiring larger tokens. This does not bound JSON heap usage, arbitrary
-custom-store latency, or client-credentials responses. Ordinary call response
+provider requiring larger tokens. This does not bound JSON heap usage or arbitrary
+custom-store latency. Client-credentials token responses have a fixed limit of
+1,048,576 decoded bytes; a larger one fails with `AUTH_FAILED`. Ordinary call response
 limits are independent; provider acceptance needs application verification.
+
+A refresh the token endpoint answers with 408, 425 or 429 keeps the stored tokens, so a
+later call can try again; another 4xx deletes them. An API's 401 drops the cached
+client-credentials token that was sent, so the next call fetches a new one; the failed
+call is not sent again.
 
 Legacy applications can explicitly use `low_level_authorization_url` and
 `low_level_exchange_code` while independently owning PKCE, CSRF, callback and

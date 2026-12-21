@@ -352,7 +352,7 @@ class WebMcpDispatch:
             return
         try:
             request = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             await _respond(send, 400, {"error": "the body is not JSON"})
             return
         if not isinstance(request, dict):

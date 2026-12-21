@@ -276,6 +276,18 @@ class EventStream(Generic[T]):
         return StreamResult(True, reconnects)
 
 
+async def _abandon(step: asyncio.Future[Any]) -> None:
+    """Cancel a read and wait for it to release its connection. The waiting
+    task may be cancelled again meanwhile (anyio does so until its scope ends);
+    awaiting the read itself would pass that on and cut its cleanup short."""
+    step.cancel()
+    while not step.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({step})
+    if not step.cancelled():
+        step.exception()  # retrieved, so asyncio does not report it
+
+
 class AsyncEventStream(Generic[T]):
     """The events of a stream, for an asynchronous client: ``async for`` over
     it, or ``await`` a helper."""
@@ -334,9 +346,7 @@ class AsyncEventStream(Generic[T]):
                 try:
                     await asyncio.wait({step, waiter}, return_when=asyncio.FIRST_COMPLETED)
                 except BaseException:
-                    step.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await step
+                    await _abandon(step)
                     raise
                 finally:
                     waiter.cancel()

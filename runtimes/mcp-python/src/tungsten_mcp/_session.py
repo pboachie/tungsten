@@ -158,7 +158,7 @@ class Session:
             )
         parsed = {} if arguments is None else arguments
         if isinstance(parsed, str):
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 parsed = json.loads(parsed)
         if not isinstance(parsed, Mapping):
             return self._failure(
@@ -392,7 +392,7 @@ class Session:
         args: Any = {} if raw is None else raw
         if isinstance(args, str):
             # Not JSON: the runtime reports the non-object arguments.
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 args = json.loads(args)
         if not isinstance(args, Mapping):
             return _Prepared(tool, args)

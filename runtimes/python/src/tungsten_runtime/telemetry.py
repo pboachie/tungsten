@@ -81,6 +81,10 @@ class TelemetryEvent(TypedDict):
     reason: TelemetryQueueReason | None
     #: Attempts sent, on ``operation.end``.
     attempts: int | None
+    #: Decoded body bytes read of a ``call`` operation's final answer, on
+    #: ``operation.end``; None when there was no response, and for streams and
+    #: downloads.
+    response_bytes: int | None
 
 
 @runtime_checkable
@@ -254,6 +258,8 @@ class TelemetrySpan:
         self._ended = False
         self._cancelled = False
         self._attempt_start = self._start
+        #: Decoded body bytes read of the last attempt's buffered answer.
+        self.response_bytes: int | None = None
 
     def emit(
         self,
@@ -267,6 +273,7 @@ class TelemetrySpan:
         http_status: int | None = None,
         reason: TelemetryQueueReason | None = None,
         attempts: int | None = None,
+        response_bytes: int | None = None,
     ) -> None:
         if self._cancelled and name != "operation.end":
             return
@@ -287,6 +294,7 @@ class TelemetrySpan:
                 "http_status": http_status,
                 "reason": reason,
                 "attempts": attempts,
+                "response_bytes": response_bytes,
             }
         )
 
@@ -351,7 +359,13 @@ class TelemetrySpan:
             http_status=_status(status),
         )
 
-    def end(self, error: Mapping[str, object] | None, cancelled: bool, status: object) -> None:
+    def end(
+        self,
+        error: Mapping[str, object] | None,
+        cancelled: bool,
+        status: object,
+        response_bytes: int | None = None,
+    ) -> None:
         """Emit ``operation.end`` once."""
         if self._ended:
             return
@@ -363,6 +377,7 @@ class TelemetrySpan:
             category=_category(error, outcome),
             http_status=_status(status),
             attempts=self._attempts,
+            response_bytes=response_bytes,
         )
 
 
