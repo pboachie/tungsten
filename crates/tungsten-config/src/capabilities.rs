@@ -427,7 +427,12 @@ const MCP: &[ToolRequirement] = &[
 const DOTNET: &[ToolRequirement] = &[ToolRequirement::new("dotnet", Some([10, 0]))];
 
 /// Typed SDK features shared by every built-in SDK target.
-const SDK: &[&str] = &["typed_sdk", "pagination_helpers", "multipart_part_encoding"];
+const SDK: &[&str] = &[
+    "typed_sdk",
+    "pagination_helpers",
+    "multipart_part_encoding",
+    "multipart_part_headers",
+];
 
 macro_rules! targets {
     ($({
@@ -508,7 +513,7 @@ targets! {
             "group", "artifact", "package", "version", "runtime", "runtime_path",
             "java_runtime_path", "coroutines", "coroutines_runtime_path", "out",
         ],
-        environments: [Jvm], features: &["typed_sdk", "pagination_helpers", "coroutines", "multipart_part_encoding"],
+        environments: [Jvm], features: &["typed_sdk", "pagination_helpers", "coroutines", "multipart_part_encoding", "multipart_part_headers"],
     },
     {
         id: "mcp", aliases: &[], source: BuiltInEmitter, family: Some("typescript"), policy: true,

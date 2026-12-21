@@ -303,7 +303,8 @@ final class Serialize {
     // ------------------------------------------------------------ bodies
 
     /** One part of a multipart body. */
-    record Part(String name, String kind, String text, byte[] data, String filename, String contentType) {}
+    record Part(String name, String kind, String text, byte[] data, String filename, String contentType,
+            List<OperationDescriptor.PartHeader> headers) {}
 
     /** What goes on the wire: nothing, bytes, or multipart parts. */
     static final class Payload {
@@ -454,6 +455,7 @@ final class Serialize {
                     String declared = d.partContentTypes().get(k);
                     boolean declaredJson = declared != null && Classify.isJsonMedia(
                             declared.split(";", 2)[0].trim().toLowerCase(java.util.Locale.ROOT));
+                    List<OperationDescriptor.PartHeader> headers = partHeaders(d, k, v);
                     for (Object x : list) {
                         Binary bin = Binary.of(x);
                         if (bin != null) {
@@ -464,17 +466,17 @@ final class Serialize {
                             shown.add(binaryDisplay(bin.length(), own));
                             parts.add(new Part(k, "file", null, bin.data(),
                                     bin.filename() != null ? bin.filename() : k,
-                                    own != null ? own : "application/octet-stream"));
+                                    own != null ? own : "application/octet-stream", headers));
                         } else if (x instanceof JsonObject) {
                             parts.add(new Part(k, "json", Json.write(x), null, null,
-                                    declaredJson ? declared : "application/json"));
+                                    declaredJson ? declared : "application/json", headers));
                             shown.add(x);
                         } else if (declared != null) {
                             parts.add(new Part(k, "typed", declaredJson ? Json.write(x) : scalar(x), null, null,
-                                    declared));
+                                    declared, headers));
                             shown.add(scalar(x));
                         } else {
-                            parts.add(new Part(k, "text", scalar(x), null, null, null));
+                            parts.add(new Part(k, "text", scalar(x), null, null, null, headers));
                             shown.add(scalar(x));
                         }
                     }
@@ -521,6 +523,25 @@ final class Serialize {
         }
     }
 
+    /**
+     * The declared headers of one multipart field's parts. Content-Disposition and Content-Type are
+     * the part's own and never come from here.
+     */
+    private static List<OperationDescriptor.PartHeader> partHeaders(OperationDescriptor.Body d, String field, Object v)
+            throws Problem {
+        List<OperationDescriptor.PartHeader> out = new ArrayList<>();
+        for (OperationDescriptor.PartHeader h : d.partHeaders().getOrDefault(field, List.of())) {
+            if (h.name().equalsIgnoreCase("content-disposition") || h.name().equalsIgnoreCase("content-type")) {
+                continue;
+            }
+            if (!Text.validHeaderName(h.name()) || !Text.validHeaderValue(h.value())) {
+                throw new Problem("body", "multipart part headers with valid names and values", v);
+            }
+            out.add(h);
+        }
+        return out;
+    }
+
     /** A multipart body and its content type. */
     static Map.Entry<byte[], String> multipart(List<Part> parts) {
         String boundary = "tungsten-" + Text.hex(Text.randomBytes(12));
@@ -541,6 +562,9 @@ final class Serialize {
                     break;
                 default:
                     head.append("Content-Disposition: form-data; name=\"").append(escapeQuotes(p.name())).append("\"\r\n");
+            }
+            for (OperationDescriptor.PartHeader h : p.headers()) {
+                head.append(h.name()).append(": ").append(h.value()).append("\r\n");
             }
             head.append("\r\n");
             out.writeBytes(Text.utf8(head.toString()));

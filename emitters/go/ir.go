@@ -308,8 +308,14 @@ type BodyContent struct {
 }
 
 type PartEncoding struct {
-	Name        string  `json:"name"`
-	ContentType *string `json:"content_type"`
+	Name        string       `json:"name"`
+	ContentType *string      `json:"content_type"`
+	Headers     []PartHeader `json:"headers"`
+}
+
+type PartHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type StatusMatch struct {

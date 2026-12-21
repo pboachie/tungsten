@@ -64,6 +64,7 @@ final class BodyDescriptor {
     required this.fields,
     required this.arg,
     this.partContentTypes = const {},
+    this.partHeaders = const {},
   });
 
   /// The media type.
@@ -84,6 +85,10 @@ final class BodyDescriptor {
   /// The media type each multipart field's parts are sent with (OpenAPI
   /// `encoding`), by wire name; a file part's own media type wins.
   final Map<String, String> partContentTypes;
+
+  /// The fixed headers (name, value) sent on each part of a multipart field
+  /// (OpenAPI `encoding`), by wire name.
+  final Map<String, List<(String, String)>> partHeaders;
 }
 
 /// A declared response: [status] an int, `"4XX"` or `"default"`.
@@ -278,10 +283,18 @@ final class OperationDescriptor {
       keyNames[_str(shape['arg'])] = arg;
     }
     final partTypes = <String, String>{};
+    final partHeaders = <String, List<(String, String)>>{};
     for (final part in _list(b['parts'])) {
       final m = _map(part);
       final type = m['content_type'];
       if (type is String) partTypes.putIfAbsent(_str(m['name']), () => type);
+      partHeaders.putIfAbsent(
+        _str(m['name']),
+        () => List.unmodifiable([
+          for (final h in _list(m['headers']))
+            (_str(_map(h)['name']), _str(_map(h)['value'])),
+        ]),
+      );
     }
     return BodyDescriptor._(
       mediaType: _str(b['media_type']),
@@ -290,6 +303,7 @@ final class OperationDescriptor {
       fields: fields,
       arg: arg,
       partContentTypes: Map.unmodifiable(partTypes),
+      partHeaders: Map.unmodifiable(partHeaders),
     );
   }
 
