@@ -317,9 +317,15 @@ runs:
               exit 1
             fi
             top=$(git rev-parse --show-toplevel)
+            # Through a file: the status of a process substitution is lost,
+            # and a failed diff must not pass as "nothing changed".
+            if ! git diff --name-only --no-renames -z "$INPUT_AFFECTED_BASE...HEAD" -- > "$log_dir/affected"; then
+              echo "::error title=tungsten::git could not compare affected-base '$INPUT_AFFECTED_BASE' with HEAD (see the log above); check out with fetch-depth: 0"
+              exit 1
+            fi
             while IFS= read -r -d '' file; do
               affected+=("$top/$file")
-            done < <(git diff --name-only --no-renames -z "$INPUT_AFFECTED_BASE...HEAD" --)
+            done < "$log_dir/affected"
           fi
           selection="workspace \`$INPUT_WORKSPACE\`"
           if [ -n "$INPUT_AFFECTED_FILES$INPUT_AFFECTED_BASE" ]; then
@@ -336,15 +342,27 @@ runs:
             echo "::error title=tungsten workspace failed::project discovery or selection failed; see the log above"
             exit 1
           else
+            # Directory names come from the checked-out tree. One with a line
+            # break could add outputs, summary rows or workflow commands, so
+            # control characters are refused before any name is printed.
+            if ! python3 -I -c '
+        import json, sys, unicodedata
+        projects = json.load(open(sys.argv[1], encoding="utf-8"))["result"]["projects"]
+        for p in projects:
+            for name in (p["id"], p["manifest"]):
+                if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in name):
+                    sys.exit("::error title=tungsten::project name " + json.dumps(name) + " contains a control character")
+        for p in projects:
+            sys.stdout.write(p["id"] + "\0" + p["manifest"] + "\0")
+        ' "$ws_json" > "$log_dir/projects"; then
+              echo "::error title=tungsten workspace failed::the discovered projects could not be used; see the log above"
+              exit 1
+            fi
             "$TUNGSTEN" workspace "$INPUT_WORKSPACE" ${ws_args[@]+"${ws_args[@]}"}
             while IFS= read -r -d '' id && IFS= read -r -d '' manifest; do
               names+=("$id")
               paths+=("$INPUT_WORKSPACE/$manifest")
-            done < <(python3 -I -c '
-        import json, sys
-        for p in json.load(open(sys.argv[1]))["result"]["projects"]:
-            sys.stdout.write(p["id"] + "\0" + p["manifest"] + "\0")
-        ' "$ws_json")
+            done < "$log_dir/projects"
           fi
         else
           while IFS= read -r project; do
@@ -439,9 +457,10 @@ runs:
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
+        delimiter="TUNGSTEN_FAILED_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
         {
-          echo "failed<<TUNGSTEN_FAILED_EOF"
+          echo "failed<<$delimiter"
           [ "${#failed[@]}" -gt 0 ] && printf '%s\n' "${failed[@]}"
-          echo "TUNGSTEN_FAILED_EOF"
+          echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
         [ "${#failed[@]}" -eq 0 ]

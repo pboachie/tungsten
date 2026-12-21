@@ -40,10 +40,10 @@ the expected `failed` output, and the regenerated project passes.
 |---|---|---|
 | `version` | required | Release to install, for example `0.1.3`. There is no "latest". |
 | `projects` | `.` | Projects to check, one per line: a directory with `tungsten.yml` or a `tungsten*.yml` manifest. Checked in the order given; every listed project is checked even after a failure. |
-| `workspace` | empty | Instead of `projects`: a workspace root (relative to `working-directory`). The projects `tungsten workspace` discovers there are checked in its discovery order. Setting both `workspace` and a non-default `projects` fails. |
+| `workspace` | empty | Instead of `projects`: a workspace root (relative to `working-directory`). The projects `tungsten workspace` discovers there are checked in its discovery order; a project name with a control character (a line break, say) fails the step. Setting both `workspace` and a non-default `projects` fails. |
 | `workspace-projects` | empty | With `workspace`: only these project ids, one per line (`--project`; an unknown id fails with `TG0644`). |
 | `affected-files` | empty | With `workspace`: only the projects that depend on one of these files, one per line (`--affected`). tungsten decides the dependency from the manifest, its declared inputs and the files its offline compilation read; a project that does not compile counts as affected by every file. |
-| `affected-base` | empty | With `workspace`: also treat the files changed in `git diff <base>...HEAD` (both sides of a rename) as affected, for example `${{ github.event.pull_request.base.sha }}`. The base must be in the checkout (`fetch-depth: 0`). When affected files are requested and nothing changed, no project is checked and the step passes. |
+| `affected-base` | empty | With `workspace`: also treat the files changed in `git diff <base>...HEAD` (both sides of a rename) as affected, for example `${{ github.event.pull_request.base.sha }}`. The base and the history up to the merge base must be in the checkout (`fetch-depth: 0`); the step fails when git cannot compute the diff. When affected files are requested and nothing changed, no project is checked and the step passes. |
 | `working-directory` | `.` | Directory the project paths are relative to. Project paths must stay inside it (no absolute paths, no `..`). |
 | `check` | `true` | Run `tungsten check`. |
 | `generate-check` | `true` | Run `tungsten generate --check`: writes nothing, exits 1 with `TG0901` when a generated file is missing, changed or extra. |
