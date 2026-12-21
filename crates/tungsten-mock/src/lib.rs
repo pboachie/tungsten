@@ -171,7 +171,7 @@
 //! # Control endpoints
 //!
 //! They answer `403` (text/plain) to a request whose `Host` is not
-//! `localhost` or a loopback address (127.0.0.0/8, `[::1]`), or that has an
+//! `localhost` or a loopback address (IPv4 or `[::1]`), or that has an
 //! `Origin` which is not, whatever the port: a web page of another site
 //! cannot read recorded calls or change the mock. A request without these
 //! headers is accepted.
