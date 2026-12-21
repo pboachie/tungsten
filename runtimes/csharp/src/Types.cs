@@ -605,9 +605,16 @@ public sealed record ClientOptions
     /// </summary>
     public byte[]? ConfirmationKey { get; init; }
     /// <summary>
-    /// Used for every request; it must not follow redirects. Default: a client without redirects,
-    /// cookies, compression or a timeout of its own.
+    /// Used for every request. Default: a client without redirects, cookies, compression or a timeout
+    /// of its own.
     /// </summary>
+    /// <remarks>
+    /// Security: a supplied client must not follow redirects. Set <c>AllowAutoRedirect = false</c> on
+    /// its handler, which .NET sets to true by default. The runtime cannot read or change that setting
+    /// and does not check it. A client that follows redirects sends requests, with the body, the API
+    /// key header and the idempotency key, to whatever host the response names, and repeats mutations
+    /// this runtime would refuse to redirect.
+    /// </remarks>
     public System.Net.Http.HttpClient? HttpClient { get; init; }
     /// <summary>The clock in epoch milliseconds.</summary>
     public Func<long>? Now { get; init; }

@@ -204,6 +204,28 @@ extension _OAuth on ClientCore {
 
   int get _tokenTimeoutMs => math.max(_timeoutMs, 1);
 
+  /// The most decoded bytes a client-credentials token response may have.
+  static const int _maxClientCredentialsResponseBytes = 1048576;
+
+  /// Whether a status refuses the grant; a timeout, an early request or a rate
+  /// limit says nothing about it.
+  static bool _refreshRejected(int status) =>
+      status >= 400 &&
+      status <= 499 &&
+      status != 408 &&
+      status != 425 &&
+      status != 429;
+
+  /// Forgets the cached client-credentials token a 401 answered, so the next
+  /// call fetches one; a newer one stays.
+  void _dropRejectedToken(List<(String, String)> sent) {
+    for (final (name, value) in sent) {
+      if (name.toLowerCase() == 'authorization') {
+        _ccTokens.removeWhere((_, cached) => value == 'Bearer ${cached.$2}');
+      }
+    }
+  }
+
   /// An OAuth2 client-credentials token, fetched once per scheme and cached
   /// until 30 s before it expires. Concurrent calls share one request
   /// (single flight through a shared Future).
@@ -247,8 +269,14 @@ extension _OAuth on ClientCore {
       ],
       body: _Encoded(empty: false, bytes: utf8.encode(form.join('&'))),
       timeoutMs: _tokenTimeoutMs,
-      maxResponseBytes: 1024 * 1024,
+      maxResponseBytes: _maxClientCredentialsResponseBytes,
     );
+    if (out.bodyFailure == 'oversized') {
+      return (
+        null,
+        'The OAuth2 token endpoint for ${sat.name} returned a response larger than $_maxClientCredentialsResponseBytes bytes.',
+      );
+    }
     if (out.kind != _Kind.response || out.body == null) {
       return (
         null,

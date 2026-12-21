@@ -446,9 +446,11 @@ internal static class Serialize
                 {
                     var pairs = FormPairs(v, parameter);
                     var raw = new JsonObject();
-                    foreach (var (k, val) in pairs)
+                    foreach (var field in pairs.GroupBy(p => p.K, StringComparer.Ordinal))
                     {
-                        raw[k] = val;
+                        // A repeated key is shown as an array of every value sent.
+                        var values = field.Select(p => (JsonNode?)p.V).ToArray();
+                        raw[field.Key] = values.Length == 1 ? values[0] : new JsonArray(values);
                     }
                     var text = string.Join("&", pairs.Select(p => FormComponent(p.K) + "=" + FormComponent(p.V)));
                     var bytes = Util.Utf8.GetBytes(text);

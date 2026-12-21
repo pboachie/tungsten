@@ -254,6 +254,16 @@ type codeClient struct {
 	redirectURI  string
 }
 
+// maxClientCredentialsResponseBytes caps the decoded body of a client-credentials
+// token response.
+const maxClientCredentialsResponseBytes int64 = 1048576
+
+// refreshRejected reports whether a token endpoint's status ends the grant. A
+// timeout, an early request or a rate limit says nothing about it.
+func refreshRejected(status int) bool {
+	return status >= 400 && status < 500 && status != 408 && status != 425 && status != 429
+}
+
 type tokenFailure struct {
 	message  string
 	rejected bool
@@ -366,7 +376,7 @@ func (c *ClientCore) tokenRequest(ctx context.Context, scheme, url string, clien
 		}
 		return StoredToken{}, &tokenFailure{
 			message:  fmt.Sprintf("The OAuth2 token endpoint for %s answered HTTP %d%s; check the code or refresh token, client credentials and redirect URI.", scheme, out.status, named),
-			rejected: out.status >= 400 && out.status < 500,
+			rejected: refreshRejected(out.status),
 		}
 	}
 	stringAt := func(path string) string {
@@ -452,7 +462,11 @@ func (c *ClientCore) fetchClientCredentialsToken(ctx context.Context, s *satisfi
 		{"Authorization", "Basic " + basic, true},
 	}
 	body := payload{bytes: []byte(strings.Join(form, "&"))}
-	out := attempt(ctx, c.http, attemptRequest{url: s.tokenURL, method: "POST", headers: headers, body: &body, timeout: c.tokenAttemptTimeout()})
+	limit := maxClientCredentialsResponseBytes
+	out := attempt(ctx, c.http, attemptRequest{url: s.tokenURL, method: "POST", headers: headers, body: &body, timeout: c.tokenAttemptTimeout(), maxResponseBytes: &limit})
+	if out.bodyFailure == "oversized" {
+		return "", fmt.Sprintf("The OAuth2 token endpoint for %s returned a response larger than %d bytes.", s.name, limit)
+	}
 	if out.kind != outcomeResponse || !out.bodyOK {
 		return "", fmt.Sprintf("The OAuth2 token endpoint for %s could not be reached; check network access and the token URL.", s.name)
 	}
@@ -475,6 +489,18 @@ func (c *ClientCore) fetchClientCredentialsToken(ctx context.Context, s *satisfi
 	c.ccTokens[s.name] = cachedToken{token: token, expiresAt: realNow + lifetime}
 	c.ccMu.Unlock()
 	return token, ""
+}
+
+// dropRejectedToken forgets the cached client-credentials token a 401 answered,
+// so that the next call fetches one; a newer token stays.
+func (c *ClientCore) dropRejectedToken(authorization string) {
+	c.ccMu.Lock()
+	defer c.ccMu.Unlock()
+	for name, cached := range c.ccTokens {
+		if authorization == "Bearer "+cached.token {
+			delete(c.ccTokens, name)
+		}
+	}
 }
 
 type cachedToken struct {

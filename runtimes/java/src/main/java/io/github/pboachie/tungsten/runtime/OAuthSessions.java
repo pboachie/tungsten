@@ -33,11 +33,18 @@ final class OAuthSessions {
     private static final class Session {
         long generation;
         long epoch;
+        /** Counts completed logins, which a refresh does not. */
+        long logins;
         int loggingOut;
         boolean closed;
     }
 
+    /** How often one acquisition reads the store again because another caller's refresh committed first. */
+    private static final int MAX_REREADS = 8;
+
     private record Version(long generation, long epoch) {}
+    /** What a logout or a new login changes and a refresh does not. */
+    private record Login(long generation, long logins) {}
     private record FlightKey(String scheme, Version version) {}
     private record RefreshResult(Auth.Token token, Version committed) {
         @Override public String toString() { return "RefreshResult{..}"; }
@@ -57,10 +64,16 @@ final class OAuthSessions {
 
     /** Admission precedes arbitrary store/clock work and lasts through physical settlement. */
     private final class TokenJob implements AutoCloseable {
-        final long started = System.nanoTime();
+        final long started;
         final long timeout;
 
         TokenJob() {
+            this(System.nanoTime());
+        }
+
+        /** Work that goes on from an earlier job, within that job's time. */
+        TokenJob(long started) {
+            this.started = started;
             timeout = OAuthInputs.timeoutNanos(core.timeout);
             OAuthInputs.require(OAuthInputs.tokenLimit(core.options.maxOAuthTokenResponseBytes));
             synchronized (lock) {
@@ -437,7 +450,9 @@ final class OAuthSessions {
                 synchronized (lock) {
                     if (!liveLocked(owned) || System.nanoTime() - started >= timeout || Thread.currentThread().isInterrupted()) return false;
                     committed[0] = mutateLocked(scheme);
-                    return committed[0] != null;
+                    if (committed[0] == null) return false;
+                    sessionLocked(scheme).logins++;
+                    return true;
                 }
             });
             TokenStore.StoredToken token = result.token();
@@ -520,10 +535,30 @@ final class OAuthSessions {
         return Auth.Token.failed("The OAuth session changed while token work was pending; obtain credentials for the current session.");
     }
 
+    /** Compared by identity: the session moved on before this acquisition handed out a token. */
+    private static final Auth.Token SUPERSEDED = changed();
+
+    private Login login(String scheme) {
+        synchronized (lock) {
+            Session session = sessionLocked(scheme);
+            return new Login(session.generation, session.logins);
+        }
+    }
+
+    /**
+     * No token was handed out yet, so an ordinary acquisition that only a refresh of the same login overtook
+     * reads the store again within its time; a logout or a new login refuses it.
+     */
     Auth.Token storedToken(String scheme, boolean force) {
-        try (TokenJob job = new TokenJob()) {
+        long started = System.nanoTime();
+        try {
             requireScheme(scheme);
-            return storedTokenOwned(scheme, force, job);
+            Login origin = login(scheme);
+            for (int reads = 0; ; reads++) {
+                Auth.Token token;
+                try (TokenJob job = new TokenJob(started)) { token = storedTokenOwned(scheme, force, job); }
+                if (token != SUPERSEDED || force || reads == MAX_REREADS || !login(scheme).equals(origin)) return token;
+            }
         }
         catch (RuntimeException failure) { return Auth.Token.failed("OAuth token admission, storage or refresh did not complete within its bounds."); }
     }
@@ -531,19 +566,21 @@ final class OAuthSessions {
     private Auth.Token storedTokenOwned(String scheme, boolean force, TokenJob job) {
         Version seen = version(scheme);
         TokenStore.StoredToken stored = readTokenOwned(scheme, job);
-        if (!job.timely() || !current(scheme, seen)) return changed();
+        if (!job.timely()) return changed();
+        if (!current(scheme, seen)) return SUPERSEDED;
         if (stored == null) return Auth.Token.failed("No OAuth2 token is stored for " + scheme
                 + "; begin a managed authorizationUrl attempt, then complete exchangeCode with its handle, full callback URL and owning session binding.");
         boolean fresh;
         try { fresh = stored.expiresAt() == null || stored.expiresAt() > core.now() + Auth.EXPIRY_SKEW_MS; }
         catch (RuntimeException failure) { return changed(); }
-        if (!job.timely() || !current(scheme, seen)) return changed();
+        if (!job.timely()) return changed();
+        if (!current(scheme, seen)) return SUPERSEDED;
         if (fresh && !force) return Auth.Token.of(stored.accessToken());
         FlightKey key = new FlightKey(scheme, seen);
         CompletableFuture<RefreshResult> flight;
         boolean owner = false;
         synchronized (lock) {
-            if (!currentLocked(scheme, seen)) return changed();
+            if (!currentLocked(scheme, seen)) return SUPERSEDED;
             flight = refreshes.get(key);
             if (flight == null) {
                 if (refreshes.size() >= OAuthInputs.CAPACITY) return Auth.Token.failed("OAuth refresh capacity is exhausted; wait for owned work to settle.");
@@ -586,8 +623,10 @@ final class OAuthSessions {
         try {
             // A caller's deadline stops its own wait, never the shared refresh.
             RefreshResult result = flight.get(Math.max(1, Math.min(job.remaining(), Deadline.remainingNanos())), TimeUnit.NANOSECONDS);
+            // Only a completed refresh can be superseded; a failed one is final.
             if (result.token().failure() != null) return result.token();
-            return job.timely() && result.committed() != null && current(scheme, result.committed()) ? result.token() : changed();
+            if (!job.timely() || result.committed() == null) return changed();
+            return current(scheme, result.committed()) ? result.token() : SUPERSEDED;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return Auth.Token.failed("OAuth token acquisition was interrupted; owned work may still be settling.");

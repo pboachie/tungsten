@@ -422,7 +422,15 @@ final class Serialize {
                 JsonObject raw = new JsonObject();
                 for (Pair p : pairs) {
                     parts.add(Text.encodeFormComponent(p.k) + "=" + Text.encodeFormComponent(p.v));
-                    raw.set(p.k, p.v);
+                    // A repeated key is shown as an array of every value sent.
+                    Object seen = raw.get(p.k);
+                    if (seen instanceof List<?> list) {
+                        List<Object> all = new ArrayList<>(list);
+                        all.add(p.v);
+                        raw.set(p.k, all);
+                    } else {
+                        raw.set(p.k, seen == null ? p.v : List.of(seen, p.v));
+                    }
                 }
                 byte[] text = Text.utf8(String.join("&", parts));
                 return new Encoded(Payload.of(text), media, redact.apply(raw), text);

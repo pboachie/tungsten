@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,24 +37,45 @@ public sealed partial class ClientCore
         return failure is not null ? (null, failure.Message) : (token, null);
     }
 
+    /// <summary>How often one acquisition reads the store again because another caller's refresh committed first.</summary>
+    private const int MaxOAuthRereads = 8;
+
+    /// <summary>
+    /// No token was handed out yet, so an ordinary acquisition that only a refresh of the same login
+    /// overtook reads the store again within its time; a logout or a new login refuses it.
+    /// </summary>
     internal async Task<(string? Token, TokenFailure? Failure)> StoredTokenInnerAsync(string scheme, bool force, CancellationToken ct)
     {
-        if (ct.IsCancellationRequested) return (null, new("OAuth token acquisition was canceled by the caller.", false));
+        var origin = OAuthLoginOf(scheme);
+        long started = Stopwatch.GetTimestamp();
+        for (int reads = 0; ; reads++)
+        {
+            var (token, failure, superseded) = await AcquireStoredTokenAsync(scheme, force, ct).ConfigureAwait(false);
+            if (!superseded || force || reads == MaxOAuthRereads || Stopwatch.GetElapsedTime(started) >= TokenAttemptTimeout() || OAuthLoginOf(scheme) != origin)
+            {
+                return (token, failure);
+            }
+        }
+    }
+
+    private async Task<(string? Token, TokenFailure? Failure, bool Superseded)> AcquireStoredTokenAsync(string scheme, bool force, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return (null, new("OAuth token acquisition was canceled by the caller.", false), false);
         var version = OAuthVersionOf(scheme);
         var stored = ReadToken(scheme);
-        if (!OAuthVersionCurrent(scheme, version)) return (null, OAuthSessionChanged());
-        if (stored is null) return (null, new($"No OAuth2 token is stored for {scheme}; begin a managed AuthorizationUrl attempt and complete it with its handle, full callback URL and owning session binding.", false));
+        if (!OAuthVersionCurrent(scheme, version)) return (null, OAuthSessionChanged(), true);
+        if (stored is null) return (null, new($"No OAuth2 token is stored for {scheme}; begin a managed AuthorizationUrl attempt and complete it with its handle, full callback URL and owning session binding.", false), false);
         bool fresh = stored.ExpiresAt is null || stored.ExpiresAt > Now() + ExpirySkewMs;
-        if (fresh && !force) return (stored.AccessToken, null);
+        if (fresh && !force) return (stored.AccessToken, null, false);
         var key = (scheme, version);
         OAuthRefreshFlight flight;
         bool owner = false;
         lock (oauthLock)
         {
-            if (!OAuthActiveLocked(scheme, version.Generation) || OAuthSessionLocked(scheme).Epoch != version.Epoch) return (null, OAuthSessionChanged());
+            if (!OAuthActiveLocked(scheme, version.Generation) || OAuthSessionLocked(scheme).Epoch != version.Epoch) return (null, OAuthSessionChanged(), true);
             if (!oauthRefreshes.TryGetValue(key, out flight!))
             {
-                if (oauthRefreshes.Count >= OAuthAttemptRules.MaxAttempts) return (null, new("OAuth refresh capacity is exhausted; wait for an owned refresh to settle.", false));
+                if (oauthRefreshes.Count >= OAuthAttemptRules.MaxAttempts) return (null, new("OAuth refresh capacity is exhausted; wait for an owned refresh to settle.", false), false);
                 flight = new();
                 oauthRefreshes.Add(key, flight);
                 owner = true;
@@ -62,10 +84,11 @@ public sealed partial class ClientCore
         if (owner) _ = RunOAuthRefreshAsync(scheme, version, stored, force, flight);
         OAuthRefreshResult result;
         try { result = await flight.Result.Task.WaitAsync(ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) { return (null, new("OAuth token acquisition was canceled by the caller.", false)); }
-        if (result.Failure is not null) return (null, result.Failure);
-        if (result.Committed is not OAuthVersion committed || !OAuthVersionCurrent(scheme, committed)) return (null, OAuthSessionChanged());
-        return (result.Token, null);
+        catch (OperationCanceledException) { return (null, new("OAuth token acquisition was canceled by the caller.", false), false); }
+        // Only a completed refresh can be superseded; a failed one is final.
+        if (result.Failure is not null) return (null, result.Failure, false);
+        if (result.Committed is not OAuthVersion committed || !OAuthVersionCurrent(scheme, committed)) return (null, OAuthSessionChanged(), true);
+        return (result.Token, null, false);
     }
 
     private async Task RunOAuthRefreshAsync(string scheme, OAuthVersion version, StoredToken previous, bool force, OAuthRefreshFlight flight)

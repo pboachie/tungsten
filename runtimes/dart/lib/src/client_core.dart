@@ -51,6 +51,10 @@ final class _Prepared {
   final _Secrets secrets;
   String? oauth;
   _PageState? pageState;
+
+  /// The last failure of a mutation that left its outcome unknown, kept
+  /// across a resend.
+  Err<Object?>? lost;
 }
 
 /// An event stream answer handed back unread by the sending loop.
@@ -1663,7 +1667,8 @@ final class ClientCore {
       attempts++;
       if (_deadlinePassed(opts)) {
         return (
-          _deadlineExpired(op, 'before the request could be sent').err,
+          p.lost ??
+              _deadlineExpired(op, 'before the request could be sent').err,
           null,
         );
       }
@@ -1724,6 +1729,9 @@ final class ClientCore {
           outcome = await sendOnce();
         }
       }
+      if (outcome.kind == _Kind.response && outcome.status == 401) {
+        _dropRejectedToken(headers);
+      }
       final ctx = _CallContext(
         api: _api,
         op: op,
@@ -1760,7 +1768,12 @@ final class ClientCore {
       }
       final failed = result! as Err<Object?>;
       final d = _Util.scrubDiagnostic(failed.error, p.secrets);
-      final done = Err<Object?>(d, partial: failed.partial);
+      final failure = Err<Object?>(d, partial: failed.partial);
+      if (mutation && d.category == 'OUTCOME_UNKNOWN') p.lost = failure;
+      // An attempt that was not sent, or a retry that never started, says
+      // nothing about an earlier attempt whose outcome is unknown.
+      final interrupted = p.lost ?? failure;
+      final done = d.httpStatus == null ? interrupted : failure;
       if (attempts > retries.max ||
           !_retryableCategories.contains(d.category)) {
         return (done, null);
@@ -1789,7 +1802,7 @@ final class ClientCore {
       }
       // A retry that could not start before the deadline is not waited for.
       final rest = _deadlineLeft(opts);
-      if (rest != null && rest <= delay) return (done, null);
+      if (rest != null && rest <= delay) return (interrupted, null);
       _onRetry(rctx, d);
       await Future<void>.delayed(
         Duration(microseconds: (math.max(delay, 0) * 1000).round()),

@@ -769,7 +769,7 @@ extension _OAuthSession on ClientCore {
           null,
           _TokenFailure(
             'The OAuth token endpoint rejected the request$label. Check credentials and authorize again.',
-            out.status >= 400 && out.status <= 499,
+            _OAuth._refreshRejected(out.status),
           ),
         );
       }

@@ -80,6 +80,9 @@ func (c *ClientCore) sendWith(ctx context.Context, p *prepared, opts CallOptions
 	for {
 		attempts++
 		if attempts == 1 && deadlineExpired(ctx) {
+			if p.lost != nil {
+				return nil, p.lost
+			}
 			return nil, deadlineFailure(op.ID, "before the request could be sent")
 		}
 		rctx := &RequestContext{
@@ -129,6 +132,11 @@ func (c *ClientCore) sendWith(ctx context.Context, p *prepared, opts CallOptions
 			outcome = attempt(ctx, c.http, attemptRequest{url: target, method: method, headers: headers, body: body, timeout: timeout, deadline: deadline, stream: stream, idle: c.streamIdle(stream), maxResponseBytes: c.responseLimit(opts)})
 		}
 		cctx := &callContext{api: c.api, op: op, key: p.key, hasKey: p.hasKey, keyHeader: p.keyHeader, attempts: attempts, check: check}
+		if outcome.kind == outcomeResponse && outcome.status == 401 {
+			if sent, ok := p.headers.get("Authorization"); ok {
+				c.dropRejectedToken(sent)
+			}
+		}
 		result, err := c.classifyResponse(cctx, p, outcome, rctx, timeout)
 		if err == nil {
 			if result.response != nil {
@@ -138,19 +146,31 @@ func (c *ClientCore) sendWith(ctx context.Context, p *prepared, opts CallOptions
 		}
 		d := scrubDiagnostic(err.Diagnostic, &p.secrets)
 		done := &Error{Diagnostic: d, Partial: err.Partial, HasPartial: err.HasPartial}
+		if mutation && d.Category == OutcomeUnknown {
+			p.lost = done
+		}
+		// settled is the failure to report when no retry follows. An attempt
+		// that was not sent, or a retry that never started, says nothing about
+		// an earlier attempt whose outcome is unknown.
+		settled := func(final bool) *Error {
+			if p.lost != nil && (!final || d.HTTPStatus == nil) {
+				return p.lost
+			}
+			return done
+		}
 		if attempts > retries.max || !retryableCategory(d.Category) {
-			return nil, done
+			return nil, settled(true)
 		}
 		if d.Retryable == RetryNever || d.Retryable == RetryAfterRemediation || (mutation && !protected) {
-			return nil, done
+			return nil, settled(true)
 		}
 		if ctx.Err() != nil {
-			return nil, done
+			return nil, settled(false)
 		}
 		var delayMs float64
 		if d.RetryAfterMs != nil && retries.honorRetryAfter {
 			if float64(*d.RetryAfterMs) > retries.maxMs {
-				return nil, done
+				return nil, settled(true)
 			}
 			delayMs = float64(*d.RetryAfterMs)
 		} else {
@@ -170,13 +190,13 @@ func (c *ClientCore) sendWith(ctx context.Context, p *prepared, opts CallOptions
 		}
 		// A retry that could not start before the deadline is not waited for.
 		if !deadline.IsZero() && !time.Now().Add(durationMs(delayMs)).Before(deadline) {
-			return nil, done
+			return nil, settled(false)
 		}
 		timer := time.NewTimer(durationMs(delayMs))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, done
+			return nil, settled(false)
 		case <-timer.C:
 		}
 	}

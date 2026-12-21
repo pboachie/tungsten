@@ -769,9 +769,10 @@ type ClientOptions struct {
 	// Operations the client resolves by id: verification hooks, endpoint
 	// previews and macro steps.
 	Operations []*OperationDescriptor
-	// HTTPClient is used for every request; it must not follow redirects
-	// (the runtime follows same-origin redirects of reads itself). Default:
-	// a client without redirects, compression or a default timeout.
+	// HTTPClient is used for every request, as a copy whose CheckRedirect the
+	// runtime replaces: it follows same-origin redirects of reads itself. A
+	// Transport must not follow redirects of its own. Default: a client
+	// without redirects, compression or a default timeout.
 	HTTPClient *http.Client
 	// Now is the clock in epoch milliseconds.
 	Now func() int64

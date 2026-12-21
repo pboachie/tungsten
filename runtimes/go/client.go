@@ -178,8 +178,9 @@ func NewClientCore(api *APIDescriptor, options ClientOptions) (*ClientCore, erro
 	}
 	if c.http == nil {
 		c.http = newHTTPClient()
-	} else if c.redirectsDisabled {
-		// Preserve the caller's transport and settings without mutating its client.
+	} else {
+		// The runtime decides every redirect itself: net/http would forward credential
+		// headers to another origin. The caller's own client is not changed.
 		copy := *c.http
 		copy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 		c.http = &copy

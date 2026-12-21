@@ -138,6 +138,10 @@ than the accepted byte cap. The monotonic token job deadline covers admitted
 reads, dispatch and final store predicates. A custom synchronous hook that
 ignores its deadline may block its owner until it settles; it cannot authorize
 a late token send or final mutation after a known expired deadline.
+A client-credentials token response has a fixed limit of 1 MiB (1,048,576 decoded
+bytes); a larger one fails with `AUTH_FAILED`. A 401 to a request sent with a
+cached client-credentials token drops that token, so the next call fetches a new
+one; the refused request is not sent again.
 
 `refresh` and automatic refresh share fenced work. `logout` fences the local
 generation before cleanup, invalidates pending attempts, and deselects stored
@@ -249,7 +253,8 @@ Schema `min_length`/`max_length` count Unicode code points (a surrogate pair is 
 surrogate is one), as JSON Schema does. A schema `pattern` is an ECMAScript expression run on
 Onigmo. One Onigmo cannot compile is accepted and reported through `on_diagnostic` as
 `PATTERN_UNCHECKED` (path, pattern and reason, never the value; once per path and pattern per
-call). Ruby matching has no time or length limit. Calling `Schema#validate` directly is silent unless
+call). So are a string over 65,536 characters and a match that takes longer than one second; the
+limit applies to each match. Calling `Schema#validate` directly is silent unless
 you pass a notes array.
 
 The runtime is synchronous and opens a new HTTP connection for each

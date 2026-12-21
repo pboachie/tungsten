@@ -28,7 +28,8 @@ final class _Outcome {
   final String? detail;
 }
 
-/// The unread body of an event stream: chunks as they arrive.
+/// The unread body of an event stream: chunks as they arrive. A slow reader
+/// holds the connection back instead of queueing the rest of the stream.
 final class _EventBody {
   _EventBody(this._client, Stream<List<int>> body, this._idleMs) {
     _sub = body.listen(
@@ -39,15 +40,30 @@ final class _EventBody {
     );
   }
 
+  /// What is queued before the connection is held back.
+  static const int _maxChunks = 64;
+  static const int _maxBytes = 256 * 1024;
+
   final HttpClient _client;
   final int _idleMs;
   late final StreamSubscription<List<int>> _sub;
   final Queue<(String, List<int>?)> _items = Queue();
   Completer<void>? _waiting;
   bool _closed = false;
+  bool _paused = false;
+  int _bytes = 0;
 
   void _push((String, List<int>?) item) {
     _items.add(item);
+    _bytes += item.$2?.length ?? 0;
+    // Only a chunk pauses: nothing follows the last item.
+    if (!_paused &&
+        !_closed &&
+        item.$2 != null &&
+        (_items.length >= _maxChunks || _bytes >= _maxBytes)) {
+      _paused = true;
+      _sub.pause();
+    }
     final w = _waiting;
     _waiting = null;
     if (w != null && !w.isCompleted) w.complete();
@@ -67,7 +83,14 @@ final class _EventBody {
       if (_closed) return ('lost', null);
       if (_items.isEmpty) return ('timeout', null);
     }
-    return _items.removeFirst();
+    final item = _items.removeFirst();
+    _bytes -= item.$2?.length ?? 0;
+    // Resumed once drained, so a read never waits on a paused connection.
+    if (_paused && _items.isEmpty) {
+      _paused = false;
+      _sub.resume();
+    }
+    return item;
   }
 
   /// Closes the connection; safe more than once.
