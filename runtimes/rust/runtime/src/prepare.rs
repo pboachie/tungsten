@@ -111,6 +111,9 @@ pub(crate) struct Prepared<'a> {
     pub oauth: Option<String>,
     /// Persists across retries and a 401 refresh of this logical request.
     pub may_have_sent: AtomicBool,
+    /// The last failure of this mutation that left its outcome unknown; it
+    /// stands when nothing sent after it reached the server.
+    pub lost: std::sync::Mutex<Option<Error>>,
 }
 
 /// A [`Prepared`] request without its borrow of the operation: an open stream
@@ -172,6 +175,8 @@ impl Detached {
             secrets: self.secrets,
             oauth: self.oauth,
             may_have_sent: self.may_have_sent,
+            // Its stream opened, so the earlier outcome is settled.
+            lost: std::sync::Mutex::new(None),
         }
     }
 }
@@ -1057,6 +1062,7 @@ impl ClientCore {
             secrets,
             oauth,
             may_have_sent: AtomicBool::new(false),
+            lost: std::sync::Mutex::new(None),
         })
     }
 

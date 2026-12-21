@@ -210,7 +210,7 @@ impl Download {
     }
 
     /// The file name of `Content-Disposition`, reduced to a plain base name
-    /// (no directory part, no control characters), or `None`. It names no
+    /// (no directory part, no `:`, no control characters), or `None`. It names no
     /// destination: callers choose where the bytes go.
     pub fn filename(&self) -> Option<&str> {
         self.filename.as_deref()
@@ -297,7 +297,8 @@ impl Download {
     /// the server: [`Download::filename`] is only a suggestion). The bytes go
     /// to a new temporary file next to it (`<name>.<random>.part`, created
     /// exclusively), which replaces `path` only once the whole body arrived;
-    /// on any failure it is removed and `path` is left as it was. Without
+    /// on any failure, or when the future is dropped, it is removed and `path`
+    /// is left as it was. Without
     /// `overwrite`, an existing destination fails with `code`
     /// `DESTINATION_EXISTS` before any byte is read, and is checked again
     /// before the rename. The parent directory must exist. Writes use
@@ -329,10 +330,14 @@ impl Download {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = match options.open(&part) {
+        let opened = match options.open(&part) {
             Ok(file) => file,
             Err(error) => return Err(self.end(Why::Sink, Some(&kind(&error)))),
         };
+        // Declared before the handle, so dropped after it: an open file
+        // cannot be removed on Windows.
+        let mut partial = PartialFile(Some(part));
+        let mut file = opened;
         let written = loop {
             match self.read().await {
                 Err(error) => break Err(error),
@@ -350,18 +355,15 @@ impl Download {
             }
         };
         drop(file);
-        let result = written.and_then(|bytes| {
+        written.and_then(|bytes| {
             if !overwrite && exists(&target) {
                 return Err(self.end(Why::Exists, None));
             }
-            std::fs::rename(&part, &target)
+            partial
+                .publish(&target)
                 .map(|()| bytes)
                 .map_err(|error| self.end(Why::Sink, Some(&kind(&error))))
-        });
-        if result.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        result
+        })
     }
 
     /// Abandon the download and release the connection. Safe to call more
@@ -381,6 +383,28 @@ impl Download {
         self.ended = Some(Err(failure.clone()));
         self.body = None;
         failure
+    }
+}
+
+/// The temporary file of a save, removed on drop unless it was published.
+struct PartialFile(Option<std::path::PathBuf>);
+
+impl PartialFile {
+    /// Rename it to `target`; on failure it is still removed on drop.
+    fn publish(&mut self, target: &std::path::Path) -> std::io::Result<()> {
+        if let Some(part) = &self.0 {
+            std::fs::rename(part, target)?;
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if let Some(part) = &self.0 {
+            let _ = std::fs::remove_file(part);
+        }
     }
 }
 
@@ -613,9 +637,10 @@ fn extended_value(value: &str) -> Option<String> {
 
 /// The file name a `Content-Disposition` value suggests (`filename*` before
 /// `filename`), reduced to a base name that cannot leave a directory: the
-/// part after the last `/` or `\`, control characters removed, spaces
-/// trimmed, at most 255 characters; `None` when nothing usable is left
-/// (empty, `.` or `..`).
+/// part after the last `/` or `\`, each `:` replaced by `_` (on Windows it
+/// would name a drive or an alternate stream), control characters removed,
+/// spaces trimmed, at most 255 characters; `None` when nothing usable is
+/// left (empty, `.` or `..`).
 pub fn disposition_filename(value: Option<&str>) -> Option<String> {
     let params = header_params(value?);
     let get = |name: &str| {
@@ -631,6 +656,7 @@ pub fn disposition_filename(value: Option<&str>) -> Option<String> {
     let stripped: String = base
         .chars()
         .filter(|c| !matches!(*c as u32, 0x00..=0x1f | 0x7f))
+        .map(|c| if c == ':' { '_' } else { c })
         .collect();
     let cleaned: String = stripped.trim_matches(' ').chars().take(255).collect();
     let cleaned = cleaned.trim_matches(' ');

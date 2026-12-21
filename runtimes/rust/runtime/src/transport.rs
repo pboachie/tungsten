@@ -114,6 +114,8 @@ pub enum AttemptOutcome {
         /// The body, or `None` when reading it failed.
         body: Option<Vec<u8>>,
         body_failure: Option<BodyFailure>,
+        /// Body bytes read, also of a body that was cut off.
+        read: u64,
     },
     /// A 2xx `text/event-stream` answer whose body is not read yet.
     Streaming {
@@ -344,12 +346,14 @@ pub async fn attempt(client: &reqwest::Client, req: &AttemptRequest<'_>) -> Atte
                     && value.parse::<u64>().map_or(true, |length| length > limit)
             })
         });
+    let mut read = 0;
     let (body, body_failure) = if over_length {
         (None, Some(BodyFailure::Oversized))
     } else {
-        let read = async {
+        let reading = async {
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| BodyFailure::Broken)? {
+                read += chunk.len() as u64;
                 if maximum.is_some_and(|limit| {
                     chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64)
                 }) {
@@ -359,7 +363,7 @@ pub async fn attempt(client: &reqwest::Client, req: &AttemptRequest<'_>) -> Atte
             }
             Ok(bytes)
         };
-        match timeout_at(deadline, read).await {
+        match timeout_at(deadline, reading).await {
             Err(_) => (None, Some(BodyFailure::Timeout)),
             Ok(Err(failure)) => (None, Some(failure)),
             Ok(Ok(bytes)) => (Some(bytes), None),
@@ -370,6 +374,7 @@ pub async fn attempt(client: &reqwest::Client, req: &AttemptRequest<'_>) -> Atte
         headers,
         body,
         body_failure,
+        read,
     }
 }
 

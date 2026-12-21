@@ -32,11 +32,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tungsten_runtime::internals::sha256_hex;
-use tungsten_runtime::{AuthSchemeDescriptor, StoredToken, TokenStore};
+use tungsten_runtime::{AuthSchemeDescriptor, StoredToken, TokenStore, generate_pkce};
 
 use crate::config::{self, Settings, Source};
 use crate::spec::CliSpec;
@@ -152,6 +152,11 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Whether both name the same item of the same store.
+    fn same_item(&self, other: &Entry) -> bool {
+        self.partition == other.partition && self.store == other.store
+    }
+
     fn to_json(&self) -> Value {
         let p = &self.partition;
         json!({
@@ -213,7 +218,7 @@ impl Entry {
 
 /// The non-secret index of stored sessions and the account each profile
 /// selected per scheme.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Index {
     pub entries: Vec<Entry>,
     /// `<profile>\n<scheme>` to account.
@@ -251,7 +256,32 @@ impl Index {
         Ok(Index { entries, active })
     }
 
-    pub(crate) fn save(&self, dir: &Path) -> Result<(), String> {
+    /// Apply one command's change to the current index: the index is read,
+    /// changed and written under an exclusive lock, so a change another
+    /// process made meanwhile is kept. Nothing that waits for a person may
+    /// happen in `change`. An error from `change` writes nothing.
+    pub(crate) fn update<T>(
+        dir: &Path,
+        wait: Duration,
+        change: impl FnOnce(&mut Index) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let lock = LockFile::index(dir, wait)?;
+        let before = Index::load(dir)?;
+        let mut index = before.clone();
+        let out = change(&mut index)?;
+        if index != before {
+            if !lock.owned() {
+                return Err(format!(
+                    "the lock {} was taken over by another command; try again",
+                    lock.path.display()
+                ));
+            }
+            index.save(dir)?;
+        }
+        Ok(out)
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), String> {
         let active: Vec<Value> = self
             .active
             .iter()
@@ -303,14 +333,45 @@ impl Index {
             })
     }
 
-    pub(crate) fn upsert(&mut self, entry: Entry) {
-        self.entries.retain(|e| e.partition != entry.partition);
-        self.entries.push(entry);
+    /// Record `entry` in place of its previous login. Entries of the same
+    /// session in another store stay, after it, and are returned: their
+    /// tokens are still there.
+    pub(crate) fn upsert(&mut self, entry: Entry) -> Vec<Entry> {
+        self.entries.retain(|e| !e.same_item(&entry));
+        let others: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.partition == entry.partition)
+            .cloned()
+            .collect();
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.partition == entry.partition)
+            .unwrap_or(self.entries.len());
+        self.entries.insert(at, entry);
+        others
     }
 
-    pub(crate) fn remove(&mut self, partition: &Partition) {
-        self.entries.retain(|e| e.partition != *partition);
+    /// Whether tokens stored where `entry`'s are have an entry.
+    pub(crate) fn names(&self, entry: &Entry) -> bool {
+        self.entries.iter().any(|e| e.same_item(entry))
     }
+
+    /// Drop `entry`, unless a later login replaced it.
+    pub(crate) fn forget(&mut self, entry: &Entry) {
+        self.entries
+            .retain(|e| !(e.same_item(entry) && e.created_at == entry.created_at));
+        let p = &entry.partition;
+        if !self.entries.iter().any(|e| e.partition == *p) {
+            self.clear_active(&p.scheme, &p.account);
+        }
+    }
+}
+
+/// A random name part.
+fn random_suffix() -> Option<String> {
+    generate_pkce().map(|p| sha256_hex(p.verifier.as_bytes())[..16].to_string())
 }
 
 /// Write `bytes` to `path` readable by the owner only, through a temporary
@@ -319,16 +380,21 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // A name nobody can predict, created exclusively: never a file or link
+    // that is already there.
+    let suffix = random_suffix().ok_or_else(|| std::io::Error::other("no source of randomness"))?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{suffix}.tmp"));
+    let tmp = path.with_file_name(name);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut file = options.open(&tmp)?;
     let result = (|| {
-        let mut file = options.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -336,6 +402,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -392,6 +459,54 @@ pub(crate) fn vault(
     }
 }
 
+/// Remove the session files of the file store that `index` does not name (a
+/// login interrupted before it was recorded, or temporary files of a crash);
+/// other files are left alone. Returns how many were removed and the
+/// failures. Call it with the index locked.
+pub(crate) fn sweep(dir: &Path, index: &Index) -> (usize, Vec<String>) {
+    let mut removed = 0;
+    let mut failed = Vec::new();
+    let sessions = dir.join("sessions");
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, failed),
+        Err(e) => return (0, vec![format!("{}: {e}", sessions.display())]),
+    };
+    let named: Vec<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.store == StoreKind::File)
+        .map(|e| format!("{}.json", e.partition.id()))
+        .collect();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                failed.push(format!("{}: {e}", sessions.display()));
+                continue;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let session = name.split_once('.').is_some_and(|(id, rest)| {
+            id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && (rest.starts_with("json") || rest.starts_with("tmp"))
+        });
+        if !session || named.contains(&name) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed.push(format!("session file {}: {e}", path.display())),
+        }
+    }
+    (removed, failed)
+}
+
 #[derive(Debug)]
 struct FileVault {
     dir: PathBuf,
@@ -443,6 +558,29 @@ enum KeychainTool {
 }
 
 const UNAVAILABLE: &str = "no keychain is available";
+const REFUSED: &str = "the keychain refused the session: it is locked, access was denied or no keychain service is running";
+
+/// How a keychain tool ended: its exit status and standard output.
+struct Ran {
+    code: Option<i32>,
+    out: Vec<u8>,
+}
+
+impl Ran {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// What a delete tool said.
+enum Deleted {
+    /// The item is gone, or there was none.
+    Gone,
+    /// It failed, for a missing item and for a refusal alike.
+    Unclear,
+    /// The keychain refused.
+    Refused,
+}
 
 impl Keychain {
     fn new(spec: &CliSpec) -> Result<Keychain, String> {
@@ -480,7 +618,7 @@ impl Keychain {
     /// Run a Windows PowerShell script against the Credential Locker. The
     /// script is fixed text naming the service and item; a secret is read
     /// from standard input.
-    fn locker(&self, body: &str, input: Option<&[u8]>) -> Result<(bool, Vec<u8>), String> {
+    fn locker(&self, body: &str, input: Option<&[u8]>) -> Result<Ran, String> {
         let script = format!(
             "$ErrorActionPreference='Stop';\
              [void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime];\
@@ -498,7 +636,7 @@ impl Keychain {
         )
     }
 
-    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<(bool, Vec<u8>), String> {
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Ran, String> {
         let mut child = Command::new(self.program())
             .args(args)
             .stdin(if input.is_some() {
@@ -518,7 +656,64 @@ impl Keychain {
         let out = child
             .wait_with_output()
             .map_err(|e| format!("{UNAVAILABLE}: {}: {e}", self.program()))?;
-        Ok((out.status.success(), out.stdout))
+        Ok(Ran {
+            code: out.status.code(),
+            out: out.stdout,
+        })
+    }
+
+    /// Run the delete tool.
+    fn delete(&self, id: &str) -> Result<Deleted, String> {
+        /// `errSecItemNotFound` as `security` exits with it.
+        const SECURITY_NOT_FOUND: i32 = 44;
+        /// The locker script's exit status for a missing item.
+        const LOCKER_NOT_FOUND: i32 = 3;
+        let (ran, not_found, otherwise) = match self.tool {
+            KeychainTool::Security => (
+                self.run(
+                    &["delete-generic-password", "-s", &self.service, "-a", id],
+                    None,
+                )?,
+                Some(SECURITY_NOT_FOUND),
+                Deleted::Refused,
+            ),
+            KeychainTool::SecretTool => (
+                self.run(&["clear", "service", &self.service, "account", id], None)?,
+                None,
+                Deleted::Unclear,
+            ),
+            // 0x80070490 is ERROR_NOT_FOUND.
+            KeychainTool::CredentialLocker => (
+                self.locker(
+                    &format!(
+                        "try{{$c=$v.Retrieve('{}','{}')}}catch{{\
+                         $e=$_.Exception;while($e){{if(('{{0:X8}}' -f $e.HResult) -eq '80070490'){{exit 3}};$e=$e.InnerException}};\
+                         exit 4}};$v.Remove($c)",
+                        ps_quote(&self.service),
+                        ps_quote(id)
+                    ),
+                    None,
+                )?,
+                Some(LOCKER_NOT_FOUND),
+                Deleted::Unclear,
+            ),
+        };
+        Ok(
+            if ran.ok() || (ran.code.is_some() && ran.code == not_found) {
+                Deleted::Gone
+            } else {
+                otherwise
+            },
+        )
+    }
+
+    /// Whether the keychain is open to this process: a throwaway item can be
+    /// written and read back.
+    fn verify_access(&self) -> Result<(), String> {
+        let id = probe_id();
+        self.write(&id, "probe")?;
+        let _ = self.delete(&id);
+        Ok(())
     }
 }
 
@@ -546,7 +741,7 @@ fn unhex(text: &str) -> Option<String> {
 
 impl Vault for Keychain {
     fn read(&self, id: &str) -> Result<Option<String>, String> {
-        let (ok, out) = match self.tool {
+        let ran = match self.tool {
             KeychainTool::Security => self.run(
                 &["find-generic-password", "-s", &self.service, "-a", id, "-w"],
                 None,
@@ -563,8 +758,8 @@ impl Vault for Keychain {
                 None,
             )?,
         };
-        let text = String::from_utf8_lossy(&out);
-        if !ok || text.trim().is_empty() {
+        let text = String::from_utf8_lossy(&ran.out);
+        if !ran.ok() || text.trim().is_empty() {
             // Both tools fail the same way for a missing item and a locked
             // or denied keychain; a later write tells them apart.
             return Ok(None);
@@ -590,7 +785,7 @@ impl Vault for Keychain {
                     "add-generic-password -U -s \"{}\" -a \"{id}\" -l \"{}\" -w \"{encoded}\"\n",
                     self.service, self.service
                 );
-                self.run(&["-i"], Some(line.as_bytes()))?.0
+                self.run(&["-i"], Some(line.as_bytes()))?.ok()
             }
             KeychainTool::SecretTool => {
                 let label = format!("{} session", self.service);
@@ -606,7 +801,7 @@ impl Vault for Keychain {
                     ],
                     Some(encoded.as_bytes()),
                 )?
-                .0
+                .ok()
             }
             KeychainTool::CredentialLocker => {
                 let (service, item) = (ps_quote(&self.service), ps_quote(id));
@@ -616,39 +811,28 @@ impl Vault for Keychain {
                      $v.Add((New-Object Windows.Security.Credentials.PasswordCredential('{service}','{item}',$p)))"
                 );
                 let line = format!("{secret}\n");
-                self.locker(&body, Some(line.as_bytes()))?.0
+                self.locker(&body, Some(line.as_bytes()))?.ok()
             }
         };
         // Read it back: interactive `security` reports success even when an
         // item was not written, and a locked collection can refuse quietly.
         if ok && self.read(id)?.as_deref() == Some(secret) {
-            Ok(())
-        } else {
-            Err("the keychain refused the session: it is locked, access was denied or no keychain service is running".to_string())
+            return Ok(());
         }
+        if ok {
+            // Do not leave behind an item that cannot be read.
+            let _ = self.delete(id);
+        }
+        Err(REFUSED.to_string())
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
-        match self.tool {
-            KeychainTool::Security => {
-                self.run(
-                    &["delete-generic-password", "-s", &self.service, "-a", id],
-                    None,
-                )?;
-            }
-            KeychainTool::SecretTool => {
-                self.run(&["clear", "service", &self.service, "account", id], None)?;
-            }
-            KeychainTool::CredentialLocker => {
-                self.locker(
-                    &format!(
-                        "try{{$v.Remove($v.Retrieve('{}','{}'))}}catch{{}}",
-                        ps_quote(&self.service),
-                        ps_quote(id)
-                    ),
-                    None,
-                )?;
-            }
+        match self.delete(id)? {
+            Deleted::Gone => {}
+            Deleted::Refused => return Err(REFUSED.to_string()),
+            // A missing item and a locked keychain fail alike, and a read
+            // could not tell them apart either.
+            Deleted::Unclear => self.verify_access()?,
         }
         match self.read(id)? {
             None => Ok(()),
@@ -657,10 +841,14 @@ impl Vault for Keychain {
     }
 }
 
+fn probe_id() -> String {
+    format!("probe-{}", std::process::id())
+}
+
 /// Write, read back and remove a throwaway item, so a login fails before
 /// the browser opens when the store cannot keep its result.
 pub(crate) fn probe(vault: &dyn Vault) -> Result<(), String> {
-    let id = format!("probe-{}", std::process::id());
+    let id = probe_id();
     vault.write(&id, "probe")?;
     vault.remove(&id)
 }
@@ -693,6 +881,7 @@ fn token_from_json(text: &str) -> Option<StoredToken> {
 struct Bound {
     id: String,
     partition: Partition,
+    store: StoreKind,
     vault: Arc<dyn Vault>,
     token: Option<StoredToken>,
 }
@@ -700,11 +889,14 @@ struct Bound {
 /// The token store of a CLI run: each bound scheme's tokens come from and go
 /// to its session's vault. Writes are fenced against the vault's current
 /// content, so a refresh that lost a race with another process or with a
-/// logout is not committed.
+/// logout is not committed; one that a logout overtook while it was written
+/// is taken back.
 #[derive(Debug)]
 pub(crate) struct SessionStore {
     bound: Mutex<BTreeMap<String, Bound>>,
-    /// Where the index lives, to keep its expiry current after a refresh.
+    /// Where the index naming the bound sessions lives, to keep its expiry
+    /// current after a refresh. `None` while a login has not recorded its
+    /// session yet.
     index_dir: Option<PathBuf>,
 }
 
@@ -721,6 +913,7 @@ impl SessionStore {
     pub(crate) fn bind(
         &self,
         partition: Partition,
+        store: StoreKind,
         vault: Arc<dyn Vault>,
         load: bool,
     ) -> Result<bool, String> {
@@ -736,6 +929,7 @@ impl SessionStore {
             Bound {
                 id,
                 partition,
+                store,
                 vault,
                 token,
             },
@@ -777,23 +971,53 @@ impl SessionStore {
         self.bound.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note_write(&self, partition: &Partition, token: Option<&StoredToken>) {
-        let Some(dir) = &self.index_dir else { return };
-        let Ok(mut index) = Index::load(dir) else {
-            return;
-        };
-        let Some(entry) = index.entries.iter_mut().find(|e| e.partition == *partition) else {
-            return;
-        };
-        match token {
-            Some(t) => {
-                entry.expires_at = t.expires_at;
-                entry.refreshable = t.refresh_token.is_some();
-                entry.granted_scope = t.scope.clone();
-            }
-            None => index.remove(partition),
+    /// Write `token` to `b`'s vault and note it in the index; false when it
+    /// is not kept. A logout drops the index entry and then looks at the
+    /// vault again, so tokens written after that look have no entry here and
+    /// are removed by this side.
+    fn commit(&self, b: &mut Bound, token: StoredToken) -> bool {
+        if b.vault.write(&b.id, &token_json(&token)).is_err() {
+            return false;
         }
-        let _ = index.save(dir);
+        let Some(dir) = &self.index_dir else {
+            b.token = Some(token);
+            return true;
+        };
+        let ours = |e: &Entry| e.partition == b.partition && e.store == b.store;
+        // An unreadable index names nothing for certain; the tokens stay.
+        if Index::load(dir).is_ok_and(|index| !index.entries.iter().any(ours)) {
+            let noted = Entry {
+                partition: b.partition.clone(),
+                store: b.store,
+                created_at: now_ms(),
+                expires_at: token.expires_at,
+                refreshable: token.refresh_token.is_some(),
+                granted_scope: token.scope.clone(),
+            };
+            if b.vault.remove(&b.id).is_err() {
+                // They cannot be taken back: name them, so a logout can.
+                let _ = Index::update(dir, LOCK_WAIT, |index| {
+                    if !index.names(&noted) {
+                        index.upsert(noted);
+                    }
+                    Ok(())
+                });
+            }
+            b.token = None;
+            return false;
+        }
+        // Only the shown expiry depends on this, so a busy index is not
+        // waited for long.
+        let _ = Index::update(dir, Duration::from_secs(2), |index| {
+            if let Some(entry) = index.entries.iter_mut().find(|e| ours(e)) {
+                entry.expires_at = token.expires_at;
+                entry.refreshable = token.refresh_token.is_some();
+                entry.granted_scope = token.scope.clone();
+            }
+            Ok(())
+        });
+        b.token = Some(token);
+        true
     }
 
     fn current(b: &Bound) -> Result<Option<StoredToken>, String> {
@@ -808,14 +1032,8 @@ impl TokenStore for SessionStore {
 
     fn set(&self, scheme: &str, token: StoredToken) {
         let mut bound = self.lock();
-        let Some(b) = bound.get_mut(scheme) else {
-            return;
-        };
-        if b.vault.write(&b.id, &token_json(&token)).is_ok() {
-            let partition = b.partition.clone();
-            b.token = Some(token.clone());
-            drop(bound);
-            self.note_write(&partition, Some(&token));
+        if let Some(b) = bound.get_mut(scheme) {
+            self.commit(b, token);
         }
     }
 
@@ -851,14 +1069,7 @@ impl TokenStore for SessionStore {
             b.token = now;
             return false;
         }
-        if b.vault.write(&b.id, &token_json(&token)).is_err() {
-            return false;
-        }
-        let partition = b.partition.clone();
-        b.token = Some(token.clone());
-        drop(bound);
-        self.note_write(&partition, Some(&token));
-        true
+        self.commit(b, token)
     }
 
     fn delete_if_current(
@@ -1035,65 +1246,136 @@ pub(crate) fn known_keys(auth: &[AuthSchemeDescriptor]) -> Vec<String> {
     keys
 }
 
-/// An exclusive claim on refreshing one session across processes: a lock
-/// file created with `create_new` under `locks/` next to the index, removed
-/// on drop. A claim older than [`RefreshLock::STALE`] is taken over (its
-/// process died or hung).
+/// How long a command waits for the index: longer than an abandoned lock is
+/// honored, so a crashed command never makes another one fail.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(65);
+
+/// An exclusive lock between processes: a file under `locks/` next to the
+/// index, created with `create_new` and holding a random token. Only the
+/// holder of that token removes it. A lock older than [`LockFile::STALE`] is
+/// taken over (its process died or hung).
 #[derive(Debug)]
-pub(crate) struct RefreshLock {
+pub(crate) struct LockFile {
     path: PathBuf,
+    token: String,
 }
 
-impl RefreshLock {
-    const STALE: std::time::Duration = std::time::Duration::from_secs(60);
+impl LockFile {
+    const STALE: Duration = Duration::from_secs(60);
 
-    /// Claim session `id`, waiting up to `wait`; `None` when another process
-    /// still holds it or the lock directory cannot be used.
-    pub(crate) async fn acquire(
-        dir: &Path,
-        id: &str,
-        wait: std::time::Duration,
-    ) -> Option<RefreshLock> {
+    /// The lock file `name`, whose directory exists on return.
+    fn path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
         let locks = dir.join("locks");
-        create_private_dir(&locks).ok()?;
-        let path = locks.join(format!("{id}.lock"));
+        create_private_dir(&locks)?;
+        Ok(locks.join(name))
+    }
+
+    /// Create `path` exclusively; `None` when it exists.
+    fn create(path: &Path) -> std::io::Result<Option<LockFile>> {
+        let token =
+            random_suffix().ok_or_else(|| std::io::Error::other("no source of randomness"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = writeln!(file, "{token}") {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(Some(LockFile {
+            path: path.to_path_buf(),
+            token,
+        }))
+    }
+
+    fn stale(path: &Path) -> bool {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Self::STALE)
+    }
+
+    /// Claim `path` once; `None` while another process holds it. An
+    /// abandoned lock is removed under a second one, `<path>.takeover`, and
+    /// judged again there: a waiter that saw the old lock cannot remove the
+    /// one its successor just created.
+    fn claim(path: &Path) -> std::io::Result<Option<LockFile>> {
+        if let Some(lock) = Self::create(path)? {
+            return Ok(Some(lock));
+        }
+        if !Self::stale(path) {
+            return Ok(None);
+        }
+        let mut guard = path.as_os_str().to_os_string();
+        guard.push(".takeover");
+        let guard = PathBuf::from(guard);
+        let Some(_guard) = Self::create(&guard)? else {
+            if Self::stale(&guard) {
+                let _ = std::fs::remove_file(&guard);
+            }
+            return Ok(None);
+        };
+        if Self::stale(path) {
+            let _ = std::fs::remove_file(path);
+        }
+        Self::create(path)
+    }
+
+    /// Lock the index, waiting up to `wait`.
+    fn index(dir: &Path, wait: Duration) -> Result<LockFile, String> {
+        let failed = |e: std::io::Error| format!("session lock in {}: {e}", dir.display());
+        let path = Self::path(dir, "sessions.lock").map_err(failed)?;
         let started = std::time::Instant::now();
         loop {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+            if let Some(lock) = Self::claim(&path).map_err(failed)? {
+                return Ok(lock);
             }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Some(RefreshLock { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Self::STALE);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                }
-                Err(_) => return None,
+            if started.elapsed() >= wait {
+                return Err(format!(
+                    "another command is changing the stored sessions ({}); try again",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Claim the refresh of session `id`, waiting up to `wait`; `None` when
+    /// another process still holds it or the lock directory cannot be used.
+    pub(crate) async fn refresh(dir: &Path, id: &str, wait: Duration) -> Option<LockFile> {
+        let path = Self::path(dir, &format!("{id}.lock")).ok()?;
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(lock) = Self::claim(&path).ok()? {
+                return Some(lock);
             }
             if started.elapsed() >= wait {
                 return None;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Whether the lock is still this process's.
+    fn owned(&self) -> bool {
+        std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.token)
     }
 }
 
-impl Drop for RefreshLock {
+impl Drop for LockFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.owned() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }

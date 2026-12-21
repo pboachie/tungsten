@@ -35,6 +35,9 @@ use crate::types::{
 };
 use crate::util::{envelope_value, get_path, get_path_str, looks_sensitive, redact_paths};
 
+/// Largest client-credentials token response read, in decoded bytes.
+const MAX_CLIENT_TOKEN_RESPONSE_BYTES: u64 = 1_048_576;
+
 /// Same-origin redirects followed for one read attempt.
 const MAX_REDIRECTS: usize = 5;
 
@@ -65,6 +68,14 @@ pub(crate) enum Handover {
     Bytes,
 }
 
+impl Prepared<'_> {
+    /// The failure to report instead of one that sent nothing: an earlier
+    /// attempt may have taken effect.
+    fn lost_outcome(&self) -> Option<Error> {
+        crate::idempotency::lock(&self.lost).clone()
+    }
+}
+
 impl ClientCore {
     pub(crate) fn check_send_deadline(
         &self,
@@ -73,6 +84,9 @@ impl ClientCore {
         check: Option<&OutcomeCheck>,
     ) -> Step<()> {
         if let Err(expired) = crate::verify::check_poll_deadline(&prepared.op.id) {
+            if let Some(lost) = prepared.lost_outcome() {
+                return Err(lost);
+            }
             if is_mutation(prepared.op) && prepared.may_have_sent.load(Ordering::Relaxed) {
                 let ctx = CallContext {
                     api: &self.inner.api,
@@ -228,7 +242,7 @@ impl ClientCore {
                             Some(crate::telemetry::queue_reason(Some(&rejected.diagnostic))),
                         );
                     }
-                    return Err(rejected);
+                    return Err(prepared.lost_outcome().unwrap_or(rejected));
                 }
             };
             self.check_send_deadline(prepared, attempts, check.as_ref())?;
@@ -357,6 +371,10 @@ impl ClientCore {
                 outcome,
                 AttemptOutcome::Response { .. } | AttemptOutcome::Streaming { .. }
             );
+            if let (Some(span), AttemptOutcome::Response { read, .. }) = (&span, &outcome) {
+                span.read(Some(*read));
+            }
+            let unsent = matches!(outcome, AttemptOutcome::NotSent(_));
             let rejected = uploading
                 .as_ref()
                 .and_then(|sent| crate::upload::attempt_failure(&call_ctx, sent, mutation));
@@ -419,9 +437,25 @@ impl ClientCore {
                 partial,
             } = error;
             let diagnostic = scrub_diagnostic(*diagnostic, &prepared.secrets);
-            let done = |d: Diagnostic, p: Option<Box<Value>>| Error {
-                diagnostic: Box::new(d),
-                partial: p,
+            if diagnostic.http_status == Some(401) {
+                self.forget_client_token(prepared).await;
+            }
+            if mutation && diagnostic.category == Category::OutcomeUnknown {
+                *crate::idempotency::lock(&prepared.lost) = Some(Error {
+                    diagnostic: Box::new(diagnostic.clone()),
+                    partial: partial.clone(),
+                });
+            }
+            // An attempt that never reached the server leaves the outcome of
+            // an earlier one unknown; an answer is reported as it is.
+            let done = |d: Diagnostic, p: Option<Box<Value>>| {
+                prepared
+                    .lost_outcome()
+                    .filter(|_| unsent)
+                    .unwrap_or_else(|| Error {
+                        diagnostic: Box::new(d),
+                        partial: p,
+                    })
             };
             if attempts > retries.max || !retryable_category(diagnostic.category) {
                 return Err(done(diagnostic, partial));
@@ -632,6 +666,7 @@ impl ClientCore {
                 headers,
                 body,
                 body_failure,
+                ..
             } => (status, headers, body, body_failure),
             AttemptOutcome::Streaming {
                 status,
@@ -1109,6 +1144,19 @@ impl ClientCore {
         }
     }
 
+    /// Drop the cached client-credentials token `prepared` was sent with, so
+    /// that the next call fetches a new one. A newer token stays cached.
+    async fn forget_client_token(&self, prepared: &Prepared<'_>) {
+        if let Some(sent) = prepared
+            .headers
+            .get("Authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            let mut cache = self.inner.oauth_tokens.lock().await;
+            cache.retain(|_, cached| cached.token != sent);
+        }
+    }
+
     async fn fetch_client_token(
         &self,
         client: OAuthClient<'_>,
@@ -1164,10 +1212,19 @@ impl ClientCore {
                 download: false,
                 upload: None,
                 idle: None,
-                max_response_bytes: None,
+                max_response_bytes: Some(MAX_CLIENT_TOKEN_RESPONSE_BYTES),
             },
         )
         .await;
+        if let AttemptOutcome::Response {
+            body_failure: Some(BodyFailure::Oversized),
+            ..
+        } = outcome
+        {
+            return Err(format!(
+                "The OAuth2 token endpoint for {name} returned a response larger than {MAX_CLIENT_TOKEN_RESPONSE_BYTES} bytes."
+            ));
+        }
         let AttemptOutcome::Response {
             status,
             headers,

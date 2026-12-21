@@ -129,13 +129,22 @@ not present the same refresh token twice (which providers that rotate refresh
 tokens treat as reuse); a refresh that loses to another process or to a logout
 is not kept.
 
+`auth login` waits only for the callback of its own sign-in: a request with
+another `state` gets HTTP 400 and the wait goes on.
+
 Tokens are kept by the session store: `keychain` (default; macOS keychain,
 the Secret Service through `secret-tool`, or the Windows Credential Locker), `file` (`sessions/` next to the
 config file, mode 0600, only when chosen with `--store file`,
 `<PREFIX>_SESSION_STORE=file` or `session_store = "file"`), or `ephemeral`
 (stored sessions are ignored). A non-secret index `sessions.json` records
-which sessions exist. `auth logout` removes local tokens only; revoke them at
-the provider if they may have been exposed.
+which sessions exist; commands that change it take turns through
+`locks/sessions.lock` (taken over after 60 seconds), so logins that overlap are
+both recorded. `auth logout` removes local tokens only; revoke them at
+the provider if they may have been exposed. A session whose tokens the store
+refuses to remove, a locked keychain for example, stays recorded and logout
+exits 7: unlock the store and run it again. `auth logout --all` also removes
+session files of the file store that the index does not name (reported as
+`unrecorded_files` with `--json`); a keychain cannot be searched for such items.
 
 ## Pass structured arguments without shell escaping
 
@@ -183,7 +192,9 @@ retries of that same call. A new key does not resolve an uncertain outcome.
 For ordinary calls, `--json` writes the success body (`null` for no body) or the
 diagnostic envelope to standard output. Notes, warnings and verification results
 go to standard error. Capture both streams and the exit code before interpreting
-the response. `--no-color` disables terminal color for text output.
+the response. Text output shows the control characters of server text as `\u{..}`
+(a string result is escaped only on a terminal), so a response cannot drive the
+terminal. `--no-color` disables terminal color for text output.
 
 | Exit | Meaning and next step |
 |---|---|

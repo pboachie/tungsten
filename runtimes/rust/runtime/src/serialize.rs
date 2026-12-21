@@ -478,9 +478,17 @@ pub fn encode_body(
                 .map(|(k, v)| format!("{}={}", encode_form_component(k), encode_form_component(v)))
                 .collect::<Vec<_>>()
                 .join("&");
+            // A repeated field shows every value, in the order sent.
             let mut raw = Map::new();
             for (k, v) in &pairs {
-                raw.insert(k.clone(), Value::String(v.clone()));
+                let v = Value::String(v.clone());
+                match raw.get_mut(k) {
+                    None => {
+                        raw.insert(k.clone(), v);
+                    }
+                    Some(Value::Array(sent)) => sent.push(v),
+                    Some(first) => *first = Value::Array(vec![first.take(), v]),
+                }
             }
             let raw = Value::Object(raw);
             Ok(EncodedBody {

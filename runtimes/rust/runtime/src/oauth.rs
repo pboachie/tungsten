@@ -736,7 +736,8 @@ impl ClientCore {
                 message: format!(
                     "The OAuth2 token endpoint for {scheme} answered HTTP {status}{named}; check the code or refresh token, client credentials and redirect URI."
                 ),
-                rejected: (400..500).contains(&status),
+                // A timeout or a rate limit says nothing about the grant.
+                rejected: (400..500).contains(&status) && !matches!(status, 408 | 425 | 429),
             });
         }
         let access = match get_path_str(value, "access_token") {

@@ -17,6 +17,7 @@ use crate::ctx::{Ctx, Fail};
 use crate::exit;
 use crate::render::{
     error_human, human_array_item, human_value, json_doc, preview_human, preview_json,
+    printable_json,
 };
 use crate::session::write_private;
 use crate::spec::CliFlag;
@@ -132,7 +133,7 @@ fn fail_partial(ctx: &mut Ctx<'_>, e: &Error) -> u8 {
     if let Some(p) = &e.partial {
         let line = format!(
             "partial result of the failed call (store any secret in it now): {}",
-            json_doc(p, false)
+            printable_json(&json_doc(p, false))
         );
         ctx.err(&line);
     }

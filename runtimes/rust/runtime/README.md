@@ -95,7 +95,12 @@ low-level utility; managed begin creates its own pair.
 Code/refresh token responses default to 64 KiB. A separately validated positive
 safe-integer `ClientOptions::max_oauth_token_response_bytes` overrides that cap.
 It bounds accepted response bytes, not decoder allocations, total invocation
-memory or client-credentials responses. Custom stores/transports own their
+memory or client-credentials responses, which have a fixed cap of 1,048,576
+decoded bytes; a larger one fails with `AUTH_FAILED`. A cached
+client-credentials token that the API answers with 401 is dropped, so the next
+call fetches a new one; the rejected request is not sent again. A refresh the
+token endpoint answers with 408, 425 or 429 fails the call but keeps the stored
+tokens; any other 4xx deletes them. Custom stores/transports own their
 settlement behavior; logical invalidation does not promise immediate physical
 zeroization or completion of externally owned work.
 
@@ -138,7 +143,9 @@ are ignored). A payload whose arrays and objects nest more than 100 levels deep
 (`webhooks::MAX_WEBHOOK_JSON_DEPTH`) is rejected as `payload_invalid`, as is one with a `\u` escape that is a lone
 surrogate or a number outside the double range. `max_body_bytes` must be at most 2^53 - 1, as in the other
 runtimes. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. Its key is the event's
+string `id`, or `<t>.<sha256(body) hex>` without one, whichever rotated secret
+matched. Unreleased 0.2.0 only.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -182,7 +189,9 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 cannot restart it. No attempt starts after it expires: the call fails with
 `code` `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once. When a retry of a mutation is
+interrupted or never reaches the server, the earlier attempt's `OUTCOME_UNKNOWN`
+is returned. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout`). An OAuth token
 request runs as its own task: the call stops waiting for it at the deadline or
 when its future is dropped, but the request is not cancelled, so a shared
@@ -275,8 +284,8 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 (`retry_backoff`). Each end carries `duration_ms` and an `outcome`: `ok`,
 `error` (with the diagnostic `category`), `cancelled`, `deadline_exceeded`, or
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
-API name, operation id, enumerated values, HTTP status codes, attempt numbers
-and durations: never URLs, headers, bodies, argument values, credentials,
+API name, operation id, enumerated values, HTTP status codes, attempt numbers,
+body sizes and durations: never URLs, headers, bodies, argument values, credentials,
 confirmation tokens, tenant labels or error text. The observer is called
 synchronously and never awaited; one that panics never changes the call.
 `MemoryTelemetryCollector` keeps the newest events up to a capacity (default 1024, at most
@@ -284,7 +293,9 @@ synchronously and never awaited; one that panics never changes the call.
 operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
-`cancelled`. Only a `call` operation's end carries the final `http_status`.
+`cancelled`. Only a `call` operation's end carries the final `http_status`
+and `response_bytes`, the decoded body bytes read for that answer (`None` for
+streams, downloads and calls without a response).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller
