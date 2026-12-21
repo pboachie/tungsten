@@ -143,6 +143,7 @@
     "rustls",
     "rustls-pki-types",
     "rustls-webpki",
+    "rustversion",
     "schemars",
     "schemars_derive",
     "semver",
