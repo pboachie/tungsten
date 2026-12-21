@@ -784,7 +784,7 @@ tungsten [--json] <command>
 | Command | Purpose |
 |---|---|
 | `init` | Write project manifests from any supported input ([Supported inputs](#supported-inputs)): `--from`, `--dir`, `--name`, `--targets`, `--force`; `--targets webmcp` includes a linked TypeScript SDK |
-| `workspace` | List the projects under a directory (bounded discovery, never following links) with their ids, outputs and inputs, and report outputs two projects share (TG0642); `--project ID` and `--affected FILE` select projects, `--run check\|generate\|lock -- ARGS` runs a command on each, one at a time. `--project ID` on `check`, `generate`, `lock` and the other project commands runs on one project of the workspace at PATH |
+| `workspace` | List the projects under a directory (bounded discovery, never following links) with their ids, outputs and inputs, and report outputs two projects share (TG0642); `--project ID` and `--affected FILE` (a file a project reads, its lock or its generated output) select projects, `--run check\|generate\|lock -- ARGS` runs a command on each, one at a time. `--project ID` on `check`, `generate`, `lock` and the other project commands runs on one project of the workspace at PATH |
 | `check` | Validate the manifests and specs and report diagnostics (`--ci`, `--strict`); opt into response quality with `--audit-contracts` or audit-only enforcement with `--require-contracts`; `--ci` runs the emitters in memory, external ones included (`--no-external` skips them) |
 | `generate` | Generate every configured target (`--target`, `--dry-run`, `--check`, `--force`, `--strict`); `--locked` refuses (TG0128) unless the project matches `tungsten.lock.json` and acquires inputs offline |
 | `ir dump` | Write the IR as JSON (`--out`, `--compact`) |
@@ -797,8 +797,8 @@ tungsten [--json] <command>
 | `lsp` | Serve diagnostics, quick fixes, completion, hover, go-to-definition and symbols for `tungsten.yml`, `agent.yml` and overlays to an editor over stdio (`--config`) |
 | `doctor` | Report external tools; pass a project path and `--strict` to fail when its required tools are missing or too old |
 | `capabilities` | Query built-in target declarations without running tools or emitters; optionally select a target id or alias, such as `capabilities py --json`; `--matrix` prints the Markdown support matrix derived from the same declarations, and `--matrix --format markdown` wraps it in the markers of the README block CI checks |
-| `lock` | Capture the project generation lock `tungsten.lock.json` offline: content identities of the manifest, profiles, agent manifest, inputs, references and overlays (in order), compiler and built-in emitter identities, effective target option digests and consumer toolchains. `--check` fails when the lock is missing, stale or corrupt, `--preview` writes nothing, `--update` accepts changed identities; `--outputs` also records or verifies the identity of the bytes each built-in target generates |
-| `bundle export` / `bundle import` | Export the locked input closure and `tungsten.lock.json` into a new plain bundle directory with a digest inventory (`--preview` lists it; `--include-input-cache` carries the verified pins of remote inputs; `--include-consumer-cache DIR` carries a prepared consumer dependency directory with provenance and platform notes; incomplete or credential-named content needs `--allow-incomplete` / `--allow-sensitive`), or validate a bundle completely and copy it into `--dest` without overwriting differing files. Neither runs emitters or grants trust |
+| `lock` | Capture the project generation lock `tungsten.lock.json` offline: content identities of the manifest, profiles, agent manifest, inputs, references and overlays (in order), compiler and built-in emitter identities, effective target option digests and consumer toolchains. `--check` fails when the lock is missing, stale or corrupt, `--preview` writes nothing, `--update` accepts changed identities; `--outputs` also records or verifies the identity of the bytes each built-in target generates; `refresh-import --apply` and `upgrade apply` keep such a record up to date, while `--update` without `--outputs` drops it and says so |
+| `bundle export` / `bundle import` | Export the locked input closure and `tungsten.lock.json` into a new plain bundle directory with a digest inventory (`--preview` lists it; `--include-input-cache` carries the verified pins of remote inputs; `--include-consumer-cache DIR` carries a prepared consumer dependency directory with provenance and platform notes; incomplete or credential-named content needs `--allow-incomplete` / `--allow-sensitive`), or validate a bundle completely and copy it into `--dest` without overwriting differing files. Both refuse version-control metadata (`.git`, `.hg`, `.svn` or a directory laid out as a Git repository) and names reserved on Windows. Neither runs emitters or grants trust |
 | `support-bundle --preview` | Inspect the exact metadata-only support manifest without writing files; `--exclude <id>` removes an entry. On Linux, macOS and Windows, `--output <PATH>` instead publishes it to a new file in an existing, trusted directory; `--inspect <FILE>` checks and shows an existing bundle |
 
 With `--json`, stdout carries exactly one JSON document described by `tungsten schema cli-output` (`lsp` speaks the language server protocol on stdio instead). Color is used only on a terminal and never when `NO_COLOR` is set.
@@ -823,9 +823,9 @@ and unchanged. Each file must be a regular, nonsymlink file, and its path is
 never recorded. Only its last 8 KiB are kept, starting at a line boundary.
 Automatic redaction then replaces environment variable values, values of
 credential-like keys (`password`, `token`, `secret`, `api_key`, `authorization`
-and similar), `Bearer`/`Basic` credentials, private-key blocks, URLs, user names
-in home directory paths and long token-like strings, and counts its
-replacements. Redaction is not a guarantee that arbitrary text is safe to
+and similar), whole `Cookie` and `Authorization` headers, `Bearer`/`Basic`
+credentials, private-key blocks, URLs, user names in home directory paths and
+long token-like strings, and counts its replacements. Redaction is not a guarantee that arbitrary text is safe to
 share: review the preview, and use `--exclude user.attachment[N]` to drop an
 attachment. An unreadable attachment fails the command before anything is
 written.

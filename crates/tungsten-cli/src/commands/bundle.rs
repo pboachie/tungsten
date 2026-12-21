@@ -24,7 +24,8 @@ use tungsten_core::Digest;
 use crate::args::{BundleExportArgs, BundleImportArgs};
 use crate::commands::lock::{self, Existing, FileRole, GapKind, GenerationRecipe};
 use crate::output::{CliError, CommandName, CommandResult, ErrorKind};
-use crate::{Report, exit, input};
+use crate::render::one_line;
+use crate::{Report, exit, input, paths};
 
 /// Bundle inventory format version.
 const BUNDLE_VERSION: u32 = 1;
@@ -185,11 +186,11 @@ pub(crate) fn export(args: &BundleExportArgs) -> Report {
         );
     };
     let lock_path = input::join(&base, lock::LOCK_FILE);
-    let current = match lock::read_lock(&lock_path) {
-        Existing::Valid(locked) => lock::compare(&locked, &recipe).is_empty(),
-        _ => false,
+    let locked = match lock::read_lock(&lock_path) {
+        Existing::Valid(locked) if lock::compare(&locked, &recipe).is_empty() => Some(locked),
+        _ => None,
     };
-    if !current {
+    let Some(locked) = locked else {
         return report.failed(
             exit::FAILED,
             CliError::new(
@@ -198,10 +199,11 @@ pub(crate) fn export(args: &BundleExportArgs) -> Report {
             )
             .with_help("review the project, run `tungsten lock` (or `tungsten lock --update`), then export again; a bundle carries only reviewed, locked identities"),
         );
-    }
+    };
     let inventory = match inventory(
         &base,
         &recipe,
+        &locked.recipe_digest,
         &lock_path,
         args.include_input_cache,
         &args.include_consumer_cache,
@@ -261,6 +263,8 @@ pub(crate) fn export(args: &BundleExportArgs) -> Report {
 fn inventory(
     base: &Path,
     recipe: &GenerationRecipe,
+    // The lock may also record outputs, which `recipe` does not carry.
+    locked_digest: &str,
     lock_path: &Path,
     include_input_cache: bool,
     consumer_cache_dirs: &[String],
@@ -408,6 +412,7 @@ fn inventory(
         return Err("the input closure exceeds the bundle limits (10000 files, 256 MiB)".into());
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    portable(&files)?;
     excluded.sort();
     let complete = excluded.is_empty()
         && !recipe
@@ -416,7 +421,7 @@ fn inventory(
             .any(|gap| gap.kind == GapKind::ExternalEmitter);
     Ok(BundleInventory {
         tungsten_bundle: BUNDLE_VERSION,
-        recipe_digest: recipe.recipe_digest.clone(),
+        recipe_digest: locked_digest.to_string(),
         manifest: recipe.project.manifest.clone(),
         files,
         excluded,
@@ -424,6 +429,21 @@ fn inventory(
         notice: NOTICE.into(),
         consumer_caches,
     })
+}
+
+/// Refuse files that would place version-control metadata, which Git and
+/// other tools execute configuration from, or names some platform resolves
+/// differently. Checked on export as well, so an exported bundle imports.
+fn portable(files: &[BundleFile]) -> Result<(), String> {
+    for file in files {
+        if let Some(reason) = paths::refused_component(&file.path) {
+            return Err(format!("{:?} {reason}", file.path));
+        }
+    }
+    match paths::git_directory(files.iter().map(|f| f.path.as_str())) {
+        Some(dir) => Err(format!("directory {dir:?} is laid out as a Git repository")),
+        None => Ok(()),
+    }
 }
 
 /// Two directories of `dirs` where the second lies within the first.
@@ -451,6 +471,9 @@ fn consumer_cache_dir(requested: &str, recipe: &GenerationRecipe) -> Result<Stri
         return Err(format!(
             "consumer cache {dir} lies in {first}, which is never carried as a consumer cache"
         ));
+    }
+    if let Some(reason) = paths::refused_component(&dir) {
+        return Err(format!("consumer cache {dir} {reason}"));
     }
     let within =
         |inner: &str, outer: &str| inner == outer || inner.starts_with(&format!("{outer}/"));
@@ -495,6 +518,9 @@ fn collect_files(base: &Path, dir: &str, found: &mut Vec<String>) -> Result<(), 
                 return Err(format!("{current} contains a name that is not UTF-8"));
             };
             let child = format!("{current}/{name}");
+            if let Some(reason) = paths::refused_component(name) {
+                return Err(format!("{child} {reason}"));
+            }
             let kind = entry
                 .file_type()
                 .map_err(|error| format!("cannot read {child}: {error}"))?;
@@ -695,6 +721,7 @@ fn validate(bundle: &Path) -> Result<(BundleInventory, Vec<Vec<u8>>), String> {
             return Err("total size exceeds 256 MiB".into());
         }
     }
+    portable(&inventory.files)?;
     let mut contents = vec![];
     for file in &inventory.files {
         let bytes = read_regular(&bundle.join(&file.path), bundle)
@@ -745,6 +772,9 @@ fn validate(bundle: &Path) -> Result<(BundleInventory, Vec<Vec<u8>>), String> {
         let first = dir.split('/').next().unwrap_or_default();
         if matches!(first, ".tungsten-inputs" | ".git" | ".hg" | ".svn") {
             return Err(format!("consumer cache {dir} lies in {first}"));
+        }
+        if let Some(reason) = paths::refused_component(&dir) {
+            return Err(format!("consumer cache {dir} {reason}"));
         }
         if !cache_dirs.insert(dir) {
             return Err(format!("duplicate consumer cache {}", cache.dir));
@@ -816,18 +846,7 @@ fn safe_relative(path: &str) -> Option<String> {
 
 /// Read a regular file under `root`, refusing links at every component below it.
 fn read_regular(path: &Path, root: &Path) -> Result<Vec<u8>, String> {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err("is or lies under a symbolic link".into());
-            }
-            Ok(_) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
+    paths::real_ancestors(root, path.strip_prefix(root).unwrap_or(path))?;
     read_bounded(path, MAX_FILE_BYTES)
 }
 
@@ -852,21 +871,12 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// The content at `root/relative`, `None` when absent. A link or non-regular
 /// entry anywhere along the path is an error (a conflict).
 fn existing(root: &Path, relative: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut current = root.to_path_buf();
-    let parts: Vec<&str> = relative.split('/').collect();
-    for (index, part) in parts.iter().enumerate() {
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-            Ok(meta) if meta.file_type().is_symlink() => return Err("symbolic link".into()),
-            Ok(meta) if index + 1 < parts.len() && !meta.file_type().is_dir() => {
-                return Err("not a directory".into());
-            }
-            Ok(_) => {}
-        }
+    paths::real_ancestors(root, Path::new(relative))?;
+    let path = root.join(relative);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => read_bounded(&path, MAX_FILE_BYTES).map(Some),
     }
-    read_bounded(&current, MAX_FILE_BYTES).map(Some)
 }
 
 /// Create `root/relative` and missing parents; never follows or replaces an
@@ -936,7 +946,12 @@ fn export_human(inventory: &BundleInventory, bundle_dir: Option<&str>) -> String
         );
     }
     for file in &inventory.excluded {
-        let _ = writeln!(text, "  excluded: {}: {}", file.path, file.reason);
+        let _ = writeln!(
+            text,
+            "  excluded: {}: {}",
+            one_line(&file.path),
+            one_line(&file.reason)
+        );
     }
     let _ = writeln!(
         text,
@@ -981,7 +996,7 @@ fn import_human(
     } else {
         format!("bundle import preview into {destination} (nothing written)\n")
     };
-    let _ = writeln!(text, "  recipe {}", inventory.recipe_digest);
+    let _ = writeln!(text, "  recipe {}", one_line(&inventory.recipe_digest));
     for file in imported {
         let status = match file.status {
             ImportStatus::New => "new",
@@ -990,12 +1005,17 @@ fn import_human(
         let _ = writeln!(text, "    {} ({status})", file.path);
     }
     for file in &inventory.excluded {
-        let _ = writeln!(text, "  not bundled: {}: {}", file.path, file.reason);
+        let _ = writeln!(
+            text,
+            "  not bundled: {}: {}",
+            one_line(&file.path),
+            one_line(&file.reason)
+        );
     }
     let _ = writeln!(
         text,
         "Run `tungsten lock --check` in {destination} to verify the locked identities before generating.\n{}",
-        inventory.notice
+        one_line(&inventory.notice)
     );
     text
 }

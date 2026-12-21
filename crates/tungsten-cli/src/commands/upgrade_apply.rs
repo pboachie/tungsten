@@ -35,7 +35,7 @@ use crate::commands::upgrade::{
     write_atomic,
 };
 use crate::output::{CliError, CommandName, CommandResult, ErrorKind};
-use crate::{Report, exit, input, targets};
+use crate::{CliEnv, Report, exit, input, targets};
 
 /// The apply journal at the workspace root.
 pub(crate) const JOURNAL_FILE: &str = "tungsten-apply.json";
@@ -111,7 +111,7 @@ struct Journal {
     lock_backed_up: bool,
 }
 
-pub(crate) fn run(args: &UpgradeApplyArgs) -> Report {
+pub(crate) fn run(args: &UpgradeApplyArgs, env: &CliEnv) -> Report {
     let mut report = Report::new(CommandName::UpgradeApply);
     let workspace = args.workspace.display().to_string();
     let manifest = match local_manifest(&args.path, "upgrade apply") {
@@ -239,6 +239,23 @@ pub(crate) fn run(args: &UpgradeApplyArgs) -> Report {
     if current_lock != plan.base_lock {
         return refuse(report, format!("{LOCK_FILE} changed since the rehearsal"));
     }
+    // Only now, as the plan identifies the recipe without outputs.
+    let recipe = if plan.write_lock {
+        match lock::keep_outputs(recipe, &lock_path, &manifest, &compiled, env) {
+            Ok(recipe) => recipe,
+            Err(diagnostics) => {
+                report.diagnostics.extend(diagnostics);
+                return refuse(
+                    report,
+                    format!(
+                        "a built-in emitter reported errors, so the outputs recorded in {LOCK_FILE} cannot be renewed"
+                    ),
+                );
+            }
+        }
+    } else {
+        recipe
+    };
 
     // Load and verify every staged target, and check the baseline.
     let mut loaded = vec![];

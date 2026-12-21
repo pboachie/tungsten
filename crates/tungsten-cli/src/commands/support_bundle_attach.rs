@@ -5,8 +5,8 @@
 //! Each file is read as one bounded, regular, nonsymlink file; only its last
 //! `MAX_ATTACHMENT_BYTES` are kept, starting at a line boundary so that a
 //! secret is never cut into an unrecognizable fragment. The text is then
-//! redacted: environment values, credential-like assignments, authorization
-//! schemes, private-key blocks, URLs, user names in home paths and long
+//! redacted: environment values, credential-like assignments, whole cookie
+//! and authorization headers, authorization schemes, private-key blocks, URLs, user names in home paths and long
 //! token-like strings. The path is never recorded. Redaction reduces risk; it
 //! is not a guarantee that arbitrary project text is safe to share, and the
 //! bundle labels every attachment as user supplied.
@@ -141,9 +141,10 @@ impl Secrets {
     }
 }
 
-const SECRET_KEYS: [&str; 16] = [
+const SECRET_KEYS: [&str; 17] = [
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "apikey",
@@ -159,6 +160,8 @@ const SECRET_KEYS: [&str; 16] = [
     "session",
     "signature",
 ];
+/// Keys whose unquoted `key: value` may hold spaces and separators.
+const PHRASE_KEYS: [&str; 4] = ["password", "passwd", "passphrase", "secret"];
 const SCHEMES: [&str; 3] = ["bearer ", "basic ", "token "];
 const REDACTED: &str = "[redacted]";
 
@@ -232,7 +235,8 @@ fn redact_urls(line: &str, count: &mut usize) -> String {
 
 /// Replaces the value of `key = value`, `key: value` and `"key": "value"`
 /// where the key names a credential, and the credential after an
-/// authorization scheme such as `Bearer`.
+/// authorization scheme such as `Bearer`. An unquoted cookie or
+/// authorization header is replaced to its end, whatever its scheme.
 fn redact_assignments(line: &str, count: &mut usize) -> String {
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -247,12 +251,16 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             {
                 i += 1;
             }
-            while i < bytes.len() && b"\"' \t".contains(&bytes[i]) {
+            let name = &lower[at..i];
+            let name_end = i;
+            while i < bytes.len() && b"\"' \t\\".contains(&bytes[i]) {
                 i += 1;
             }
             if i >= bytes.len() || !b":=".contains(&bytes[i]) {
                 continue;
             }
+            let quoted_key = bytes[name_end..i].iter().any(|b| b"\"'".contains(b));
+            let colon = bytes[i] == b':';
             i += 1;
             if i < bytes.len() && bytes[i] == b'>' {
                 i += 1;
@@ -260,7 +268,26 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             while i < bytes.len() && b" \t".contains(&bytes[i]) {
                 i += 1;
             }
-            spans.push(value_span(bytes, i));
+            let header = name.ends_with("cookie") || name.ends_with("authorization");
+            let phrase = colon && PHRASE_KEYS.contains(&key);
+            spans.push(if quote_at(bytes, i).is_some() || !(header || phrase) {
+                value_span(bytes, i)
+            } else {
+                // `-H "Cookie: a=1; b=2"`: the value ends with the string
+                // that holds the key.
+                let end = open_quote(&bytes[..at])
+                    .filter(|_| !quoted_key)
+                    .and_then(|quote| closing_quote(bytes, i, quote))
+                    .unwrap_or(bytes.len());
+                (
+                    i,
+                    if header {
+                        end
+                    } else {
+                        phrase_end(bytes, i, end)
+                    },
+                )
+            });
         }
     }
     for scheme in SCHEMES {
@@ -274,15 +301,13 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
 
 /// A quoted value without its quotes, or an unquoted one up to a separator.
 fn value_span(bytes: &[u8], start: usize) -> (usize, usize) {
-    match bytes.get(start) {
-        Some(&quote) if quote == b'"' || quote == b'\'' => {
-            let end = bytes[start + 1..]
-                .iter()
-                .position(|&b| b == quote)
-                .map_or(bytes.len(), |n| start + 1 + n);
-            (start + 1, end)
+    match quote_at(bytes, start) {
+        Some(quote) => {
+            let start = start + quote.escapes + 1;
+            let end = closing_quote(bytes, start, quote).unwrap_or(bytes.len());
+            (start, end)
         }
-        _ => {
+        None => {
             let end = bytes[start..]
                 .iter()
                 .position(|b| b.is_ascii_whitespace() || b",;&\"'".contains(b))
@@ -290,6 +315,94 @@ fn value_span(bytes: &[u8], start: usize) -> (usize, usize) {
             (start, end)
         }
     }
+}
+
+/// The end of an unquoted passphrase within `..end`: before `, ` or a
+/// following `word=`, so the rest of a structured log line survives.
+fn phrase_end(bytes: &[u8], start: usize, end: usize) -> usize {
+    (start..end)
+        .find(|&i| {
+            let rest = &bytes[i + 1..end];
+            match bytes[i] {
+                b',' => rest.first().is_none_or(u8::is_ascii_whitespace),
+                b' ' | b'\t' => {
+                    let word = rest
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphanumeric() || b"_-.".contains(b))
+                        .count();
+                    word > 0 && rest.get(word) == Some(&b'=')
+                }
+                _ => false,
+            }
+        })
+        .unwrap_or(end)
+}
+
+/// A quote character preceded by `escapes` backslashes: more than none inside
+/// a string that is itself quoted, such as JSON within a JSON log line.
+#[derive(Debug, Clone, Copy)]
+struct Quote {
+    mark: u8,
+    escapes: usize,
+}
+
+fn quote_at(bytes: &[u8], start: usize) -> Option<Quote> {
+    let escapes = bytes[start..].iter().take_while(|&&b| b == b'\\').count();
+    match bytes.get(start + escapes) {
+        Some(&mark @ (b'"' | b'\'')) => Some(Quote { mark, escapes }),
+        _ => None,
+    }
+}
+
+impl Quote {
+    /// Whether the same mark after `escapes` backslashes ends the string,
+    /// rather than being an escaped quote within it.
+    fn closed_by(self, escapes: usize) -> bool {
+        escapes >= self.escapes && (escapes - self.escapes).is_multiple_of(2 * (self.escapes + 1))
+    }
+}
+
+/// Where the string opened by `quote` before `start` ends, excluding the
+/// closing quote and its escapes. A doubled `''` is part of the value.
+fn closing_quote(bytes: &[u8], start: usize, quote: Quote) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        let escapes = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+        i += escapes;
+        if bytes.get(i) == Some(&quote.mark) && quote.closed_by(escapes) {
+            if quote.mark == b'\'' && quote.escapes == 0 && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i - quote.escapes);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The string still open at the end of `bytes`. An apostrophe within a word
+/// opens none.
+fn open_quote(bytes: &[u8]) -> Option<Quote> {
+    let mut open: Option<Quote> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let escapes = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+        i += escapes;
+        if let Some(&mark @ (b'"' | b'\'')) = bytes.get(i) {
+            open = match open {
+                Some(quote) if quote.mark == mark && quote.closed_by(escapes) => None,
+                Some(quote) => Some(quote),
+                None if mark == b'\'' && start > 0 && bytes[start - 1].is_ascii_alphanumeric() => {
+                    None
+                }
+                None => Some(Quote { mark, escapes }),
+            };
+        }
+        i += 1;
+    }
+    open
 }
 
 /// Replaces the user name after `/home/`, `/Users/` and `\Users\`.
@@ -350,7 +463,7 @@ fn replace_spans(
         end > start
             && line.is_char_boundary(start)
             && line.is_char_boundary(end)
-            && !line[start..end].starts_with("[redacted")
+            && !is_marker(&line[start..end])
             && &line[start..end] != "[user]"
     });
     if spans.is_empty() {
@@ -371,4 +484,10 @@ fn replace_spans(
     }
     out.push_str(&line[cursor..]);
     out
+}
+
+/// An earlier marker, possibly cut at its space; not a value that merely
+/// starts with one, such as the rest of a cookie after a replaced variable.
+fn is_marker(text: &str) -> bool {
+    text.starts_with("[redacted") && text.find(']').is_none_or(|end| end + 1 == text.len())
 }

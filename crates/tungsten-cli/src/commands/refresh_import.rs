@@ -10,7 +10,8 @@
 //! - a unified diff of the converted document;
 //! - each added, removed or changed operation, keyed by method and path
 //!   template, with the facts that changed (origin, authentication, policy,
-//!   parameters, request, responses, operationId);
+//!   parameters, request, responses, operationId), including changes in the
+//!   components they reference;
 //! - which approved imported operations need renewed review. An approval is
 //!   carried over silently only when the operation keeps its method, path,
 //!   id and every fact; a changed, moved or newly matched approval must be
@@ -33,6 +34,7 @@
 //! completes the staged refresh, and the journal is removed only after the
 //! last write succeeded.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -51,8 +53,9 @@ use super::init_input::{ConvertOptions, PreparedImport, convert};
 use super::lock::{self, Existing, LOCK_FILE};
 use crate::args::RefreshImportArgs;
 use crate::output::{CliError, CommandName, CommandResult, ErrorKind, TargetDiff};
+use crate::render::one_line;
 use crate::textdiff::{Side, unified};
-use crate::{CliEnv, Report, exit, input};
+use crate::{CliEnv, Report, exit, input, paths};
 
 /// Project-relative directory holding the journal and backups of an apply.
 const STATE_DIR: &str = ".tungsten/refresh-import";
@@ -241,9 +244,9 @@ pub(crate) fn run(args: &RefreshImportArgs, env: &CliEnv, no_external: bool) -> 
             );
         }
         return if args.rollback {
-            rollback(report, &root, &state_dir)
+            rollback(report, &root, &state_dir, &manifest)
         } else {
-            resume(report, &root, &state_dir)
+            resume(report, &root, &state_dir, &manifest, env)
         };
     }
     if pending {
@@ -277,7 +280,7 @@ pub(crate) fn pending_diagnostic(path: &Path) -> Option<tungsten_core::Diagnosti
                 "an interrupted `refresh-import --apply` left the converted input partly refreshed",
             )
             .at(journal, "", None)
-            .with_help("run `tungsten refresh-import --resume` to finish the reviewed refresh, or --rollback to restore the backed-up files")
+            .with_help("run `tungsten refresh-import --resume` to finish the reviewed refresh, or --rollback to restore the backed-up files; if you never started a refresh here, do neither: delete .tungsten/refresh-import and review where it came from")
         })
 }
 
@@ -347,9 +350,7 @@ impl Plan {
         let spec_path = root.join(&input.spec);
         let old_text = read_text(&spec_path)
             .ok_or_else(|| usage("cannot read the converted input", "restore the file"))?;
-        let report_path = spec_path
-            .parent()
-            .map_or_else(|| PathBuf::from(REPORT_FILE), |dir| dir.join(REPORT_FILE));
+        let report_path = report_path(&spec_path);
         let old_report = read_bytes(&report_path);
         let from = args
             .from
@@ -604,7 +605,26 @@ impl Plan {
             report.result = Some(CommandResult::RefreshImport(Box::new(result)));
             return report;
         }
-        match self.apply(manifest, root, lock_current == Some(true)) {
+        // Recorded output identities are renewed with the lock, so an emitter
+        // error must surface before the first file is replaced.
+        if lock_current == Some(true)
+            && let Some(recipe) = lock::capture(manifest, &new)
+            && lock::keep_outputs(recipe, &lock_path, manifest, &new, env).is_err()
+        {
+            result.state = RefreshState::Refused;
+            report.exit = exit::REFUSED;
+            report.error = Some(
+                CliError::new(
+                    ErrorKind::Refused,
+                    format!("a built-in emitter reports errors for the refreshed conversion, so the outputs recorded in {LOCK_FILE} cannot be renewed"),
+                )
+                .with_help("fix the reported emitter diagnostics, or record the lock without --outputs, and preview again; nothing was written"),
+            );
+            report.human = human(&result);
+            report.result = Some(CommandResult::RefreshImport(Box::new(result)));
+            return report;
+        }
+        match self.apply(manifest, root, lock_current == Some(true), env) {
             Ok((written, lock_updated)) => {
                 result.state = RefreshState::Applied;
                 result.written = written;
@@ -615,6 +635,7 @@ impl Plan {
                 report.result = Some(CommandResult::RefreshImport(Box::new(result)));
                 report
             }
+            Err(error) if error.kind == ErrorKind::Refused => report.failed(exit::REFUSED, error),
             Err(error) => report.failed(exit::INTERNAL, error),
         }
     }
@@ -681,18 +702,14 @@ impl Plan {
         manifest: &Path,
         root: &Path,
         relock: bool,
+        env: &CliEnv,
     ) -> Result<(Vec<String>, bool), CliError> {
         let io = |what: &str, e: &dyn std::fmt::Display| {
             CliError::new(ErrorKind::Io, format!("{what}: {e}")).with_help(
                 "run `tungsten refresh-import --rollback` to restore the backed-up files",
             )
         };
-        let relative = |path: &Path| -> String {
-            path.strip_prefix(root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
+        let relative = |path: &Path| relative(root, path);
         // Planned replacements: project-relative path and new content (None removes).
         let mut files: Vec<(String, Option<Vec<u8>>)> = vec![(
             relative(&self.spec_path),
@@ -734,6 +751,21 @@ impl Plan {
         if relock {
             derived.push(LOCK_FILE.to_string());
         }
+
+        // Refuse before writing what --resume and --rollback would refuse.
+        let targets = Targets::of(root, manifest);
+        real_state_dir(root)
+            .and_then(|()| {
+                files
+                    .iter()
+                    .map(|(path, _)| path)
+                    .chain(&derived)
+                    .try_for_each(|path| targets.check(root, path))
+            })
+            .map_err(|reason| {
+                CliError::new(ErrorKind::Refused, format!("cannot refresh in place: {reason}"))
+                    .with_help("nothing was written; name the converted input by its real path in the manifest, or move it")
+            })?;
 
         // Stage everything first: backups, new content and the journal. From
         // here on --rollback restores and --resume completes the refresh.
@@ -788,7 +820,7 @@ impl Plan {
             .map_err(|e| io("cannot encode the refresh journal", &e))?;
         write_atomic(&state_dir.join(JOURNAL), &encoded)
             .map_err(|e| io("cannot write the refresh journal", &e))?;
-        complete(root, &state_dir, &journal)
+        complete(root, &state_dir, &journal, env)
     }
 }
 
@@ -799,6 +831,7 @@ fn complete(
     root: &Path,
     state_dir: &Path,
     journal: &Journal,
+    env: &CliEnv,
 ) -> Result<(Vec<String>, bool), CliError> {
     let io = |what: &str, e: &dyn std::fmt::Display| {
         CliError::new(ErrorKind::Io, format!("{what}: {e}")).with_help(
@@ -841,7 +874,18 @@ fn complete(
             )
             .with_help("run `tungsten refresh-import --rollback` to restore the backed-up files")
         })?;
-        lock::write_lock(&root.join(LOCK_FILE), &recipe)
+        // The replaced lock is still in place, also on --resume.
+        let lock_path = root.join(LOCK_FILE);
+        let recipe = lock::keep_outputs(recipe, &lock_path, &manifest, &compiled, env).map_err(
+            |diagnostics| {
+                let first = diagnostics.first().map_or("", |d| d.message.as_str());
+                io(
+                    "cannot renew the outputs recorded in the generation lock",
+                    &first,
+                )
+            },
+        )?;
+        lock::write_lock(&lock_path, &recipe)
             .map_err(|e| io("cannot write the generation lock", &e))?;
         written.push(LOCK_FILE.to_string());
     }
@@ -854,37 +898,158 @@ fn complete(
     Ok((written, journal.relock))
 }
 
-/// Read a journal written by this command, refusing paths that leave the
-/// project or the state directory.
-fn read_journal(state_dir: &Path) -> Result<Journal, CliError> {
-    let fail = |message: &str| {
-        CliError::new(ErrorKind::Io, message.to_string()).with_help(format!(
-            "restore the project from version control, then delete {STATE_DIR}"
+/// `path` as the journal names it: relative to the project when it lies in it.
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The import report beside a converted document.
+fn report_path(spec_path: &Path) -> PathBuf {
+    spec_path
+        .parent()
+        .map_or_else(|| PathBuf::from(REPORT_FILE), |dir| dir.join(REPORT_FILE))
+}
+
+/// Whether a journaled path leaves the project directory.
+fn leaves_project(path: &str) -> bool {
+    Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// The files a refresh of this project may write or remove: the manifest, its
+/// lock, the input cache and each input's document and import report. A
+/// journal can arrive with a checkout, so it is held to the same files.
+struct Targets {
+    manifest: String,
+    inputs: BTreeSet<String>,
+}
+
+impl Targets {
+    fn of(root: &Path, manifest: &Path) -> Self {
+        let config = read_text(manifest)
+            .and_then(|text| tungsten_config::parse_str("tungsten.yml", &text).0);
+        let mut inputs = BTreeSet::new();
+        for input in config.iter().flat_map(|config| &config.inputs) {
+            if tungsten_openapi::acquire::is_remote(&input.spec) {
+                continue;
+            }
+            let spec_path = root.join(&input.spec);
+            let spec = relative(root, &spec_path);
+            // Outside the project only an existing conversion is a target, so
+            // a manifest shipped with a journal cannot name any other file.
+            if leaves_project(&spec)
+                && !read_text(&spec_path)
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some_and(|doc| is_converted(&doc))
+            {
+                continue;
+            }
+            inputs.insert(relative(root, &report_path(&spec_path)));
+            inputs.insert(spec);
+        }
+        Self {
+            manifest: relative(root, manifest),
+            inputs,
+        }
+    }
+
+    /// The error names why a refresh must not touch `path`.
+    fn check(&self, root: &Path, path: &str) -> Result<(), String> {
+        if let Some(reason) = paths::refused_component(path) {
+            return Err(format!("{} {reason}", one_line(path)));
+        }
+        let outside = leaves_project(path);
+        let allowed = self.inputs.contains(path)
+            || path == self.manifest
+            || path == LOCK_FILE
+            || (!outside && path.starts_with(".tungsten-inputs/"));
+        if !allowed {
+            return Err(if outside {
+                format!("{path} is outside the project and not a converted input of its manifest")
+            } else {
+                format!("{path} is not a file a refresh writes")
+            });
+        }
+        // An absolute path is used exactly as the manifest spells it.
+        if Path::new(path).is_absolute() {
+            return Ok(());
+        }
+        paths::real_ancestors(root, Path::new(path)).map_err(|reason| format!("{path} {reason}"))
+    }
+}
+
+/// Require the state directory, when present, to be real directories.
+fn real_state_dir(root: &Path) -> Result<(), String> {
+    [JOURNAL, "staged/0", "backup/0"]
+        .iter()
+        .try_for_each(|name| {
+            let path = format!("{STATE_DIR}/{name}");
+            paths::real_ancestors(root, Path::new(&path))
+                .map_err(|reason| format!("{path} {reason}"))
+        })
+}
+
+/// Read a journal written by this command and check every path in it before
+/// anything is written or removed: only the files a refresh of the manifest
+/// writes, through real directories, from the staged and backed-up content.
+fn read_journal(root: &Path, state_dir: &Path, manifest: &Path) -> Result<Journal, CliError> {
+    let fail = |message: String| {
+        CliError::new(ErrorKind::Io, message).with_help(format!(
+            "nothing was changed; restore the project from version control if needed, then delete {STATE_DIR}"
         ))
     };
+    real_state_dir(root)
+        .map_err(|reason| fail(format!("the refresh journal is unusable: {reason}")))?;
     let journal: Journal = read_bytes(&state_dir.join(JOURNAL))
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .filter(|j: &Journal| j.version == 1)
-        .ok_or_else(|| fail("the refresh journal is unreadable"))?;
-    let unsafe_path =
-        |p: &str| Path::new(p).is_absolute() || p.split(['/', '\\']).any(|part| part == "..");
-    let paths = journal
-        .entries
-        .iter()
-        .flat_map(|e| [Some(&e.path), e.backup.as_ref(), e.staged.as_ref()])
-        .flatten()
-        .chain(journal.manifest.as_ref());
-    for path in paths {
-        if unsafe_path(path) {
-            return Err(fail("the refresh journal names a path outside the project"));
+        .ok_or_else(|| fail("the refresh journal is unreadable".into()))?;
+    let manifest = match &journal.manifest {
+        None => manifest.to_path_buf(),
+        Some(name) if !name.contains(['/', '\\']) && input::is_manifest_name(Path::new(name)) => {
+            root.join(name)
         }
+        Some(_) => return Err(fail("the refresh journal names an invalid manifest".into())),
+    };
+    let targets = Targets::of(root, &manifest);
+    let pin = journal
+        .pin
+        .as_deref()
+        .map(tungsten_openapi::acquire::pin_file)
+        .transpose()
+        .map_err(|_| fail("the refresh journal names an invalid source".into()))?;
+    for (index, entry) in journal.entries.iter().enumerate() {
+        let named = |name: &Option<String>, dir: &str| {
+            name.as_ref()
+                .is_none_or(|name| *name == format!("{dir}/{index}"))
+        };
+        if !named(&entry.backup, "backup") || !named(&entry.staged, "staged") {
+            return Err(fail(
+                "the refresh journal names content outside its own directory".into(),
+            ));
+        }
+    }
+    for path in journal.entries.iter().map(|e| &e.path).chain(&pin) {
+        targets
+            .check(root, path)
+            .map_err(|reason| fail(format!("the refresh journal is refused: {reason}")))?;
     }
     Ok(journal)
 }
 
 /// Finish an interrupted --apply from its staged content.
-fn resume(mut report: Report, root: &Path, state_dir: &Path) -> Report {
-    let journal = match read_journal(state_dir) {
+fn resume(
+    mut report: Report,
+    root: &Path,
+    state_dir: &Path,
+    manifest: &Path,
+    env: &CliEnv,
+) -> Report {
+    let journal = match read_journal(root, state_dir, manifest) {
         Ok(journal) => journal,
         Err(error) => return report.failed(exit::FAILED, error),
     };
@@ -898,7 +1063,7 @@ fn resume(mut report: Report, root: &Path, state_dir: &Path) -> Report {
             .with_help("run `tungsten refresh-import --rollback`, then refresh again"),
         );
     }
-    match complete(root, state_dir, &journal) {
+    match complete(root, state_dir, &journal, env) {
         Ok((written, relocked)) => {
             let result = RefreshImportResult {
                 state: RefreshState::Resumed,
@@ -930,8 +1095,8 @@ fn resume(mut report: Report, root: &Path, state_dir: &Path) -> Report {
 
 /// Restore every journaled file from its backup (or remove a file that did
 /// not exist before), then drop the journal.
-fn rollback(mut report: Report, root: &Path, state_dir: &Path) -> Report {
-    let journal = match read_journal(state_dir) {
+fn rollback(mut report: Report, root: &Path, state_dir: &Path, manifest: &Path) -> Report {
+    let journal = match read_journal(root, state_dir, manifest) {
         Ok(journal) => journal,
         Err(error) => return report.failed(exit::FAILED, error),
     };
@@ -1128,7 +1293,8 @@ fn operations(doc: &Value) -> BTreeMap<String, &Value> {
 }
 
 /// The comparable facts of one operation, with path- and document-level
-/// servers, parameters and security resolved as OpenAPI applies them.
+/// servers, parameters and security resolved as OpenAPI applies them. What
+/// parameters, request and responses reference is compared by [`Components`].
 fn facts(doc: &Value, key: &str) -> BTreeMap<&'static str, Value> {
     let (method, path) = key.split_once(' ').unwrap_or_default();
     let item = &doc["paths"][path];
@@ -1162,10 +1328,12 @@ fn facts(doc: &Value, key: &str) -> BTreeMap<&'static str, Value> {
         .filter_map(Value::as_array)
         .flatten()
     {
+        // A referenced parameter is identified by what it resolves to.
+        let named = resolve(doc, p);
         let id = format!(
             "{}:{}",
-            p["in"].as_str().unwrap_or(""),
-            p["name"].as_str().unwrap_or("")
+            named["in"].as_str().unwrap_or(""),
+            named["name"].as_str().unwrap_or("")
         );
         parameters.insert(id, p.clone());
     }
@@ -1187,6 +1355,97 @@ fn facts(doc: &Value, key: &str) -> BTreeMap<&'static str, Value> {
         ("responses", op["responses"].clone()),
         ("operation_id", op["operationId"].clone()),
     ])
+}
+
+/// `value`, or what its chain of local `$ref`s leads to.
+fn resolve<'a>(doc: &'a Value, mut value: &'a Value) -> &'a Value {
+    let mut seen = BTreeSet::new();
+    while let Some(next) = value
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(tungsten_openapi::local_pointer)
+        .filter(|pointer| seen.insert(pointer.clone()))
+        .and_then(|pointer| doc.pointer(&pointer))
+    {
+        value = next;
+    }
+    value
+}
+
+/// The local pointers `value` refers to directly: every `$ref`, and the
+/// component schemas a discriminator maps to.
+fn references(value: &Value) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                found.extend(
+                    map.get("$ref")
+                        .and_then(Value::as_str)
+                        .and_then(tungsten_openapi::local_pointer),
+                );
+                let mapped = map.get("discriminator").and_then(|d| d.get("mapping"));
+                for target in mapped
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|mapping| mapping.values())
+                    .filter_map(Value::as_str)
+                {
+                    // A mapping names a schema by reference or by bare name.
+                    let name = target.replace('~', "~0").replace('/', "~1");
+                    found.insert(format!("/components/schemas/{name}"));
+                    found.extend(tungsten_openapi::local_pointer(target));
+                }
+                pending.extend(map.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Whether two revisions differ in anything a fact reaches through local
+/// `$ref`s. Per component, the comparison and its references are computed
+/// once, however many operations share it.
+struct Components<'a> {
+    old: &'a Value,
+    new: &'a Value,
+    /// Pointer to (changed, references of the old value).
+    known: RefCell<BTreeMap<String, (bool, BTreeSet<String>)>>,
+}
+
+impl<'a> Components<'a> {
+    fn new(old: &'a Value, new: &'a Value) -> Self {
+        Self {
+            old,
+            new,
+            known: RefCell::default(),
+        }
+    }
+
+    /// `fact` is the same in both revisions, so as long as every component
+    /// reached is unchanged, both revisions reach the same ones.
+    fn changed_below(&self, fact: &Value) -> bool {
+        let mut known = self.known.borrow_mut();
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<String> = references(fact).into_iter().collect();
+        while let Some(pointer) = pending.pop() {
+            if !seen.insert(pointer.clone()) {
+                continue;
+            }
+            let (changed, references) = known.entry(pointer).or_insert_with_key(|pointer| {
+                let (old, new) = (self.old.pointer(pointer), self.new.pointer(pointer));
+                (old != new, old.map(references).unwrap_or_default())
+            });
+            if *changed {
+                return true;
+            }
+            pending.extend(references.iter().cloned());
+        }
+        false
+    }
 }
 
 /// `METHOD /path` to (operation id, approved) for one namespace's
@@ -1240,6 +1499,7 @@ fn compare_operations(
         .filter_map(|(k, op)| Some((operation_id(op)?, k.clone())))
         .collect();
     let keys: BTreeSet<&String> = old_ops.keys().chain(new_ops.keys()).collect();
+    let components = Components::new(old_doc, new_doc);
     let mut out = vec![];
     for key in keys {
         let before = old_approved.get(key);
@@ -1259,7 +1519,11 @@ fn compare_operations(
                 let (a, b) = (facts(old_doc, key), facts(new_doc, key));
                 let changed: Vec<String> = a
                     .iter()
-                    .filter(|(name, value)| b.get(*name) != Some(*value))
+                    .filter(|(name, value)| {
+                        b.get(*name) != Some(*value)
+                            || (matches!(**name, "parameters" | "request" | "responses")
+                                && components.changed_below(value))
+                    })
                     .map(|(name, _)| (*name).to_string())
                     .collect();
                 (OperationChangeKind::Changed, changed)
@@ -1425,7 +1689,7 @@ fn human(r: &RefreshImportResult) -> String {
         } else if op.approved_before && !op.approved_after {
             line.push_str(" [approval no longer applies]");
         }
-        let _ = writeln!(text, "{line}");
+        let _ = writeln!(text, "{}", one_line(&line));
     }
     if !r.targets.is_empty() {
         let _ = writeln!(text, "\ngenerated outputs after refresh:");

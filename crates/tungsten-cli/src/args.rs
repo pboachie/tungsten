@@ -326,8 +326,8 @@ pub(crate) struct WorkspaceArgs {
     #[arg(long, value_name = "ID")]
     pub project: Vec<String>,
     /// Only the projects that depend on FILE: its manifest, a declared
-    /// input, or a file the project's offline compilation read or looked
-    /// for. A project that does not compile counts as depending on every
+    /// input, its tungsten.lock.json, a file in a target's output directory,
+    /// or a file the project's offline compilation read or looked for. A project that does not compile counts as depending on every
     /// file. Repeatable; combined with --project, both must hold.
     #[arg(long, value_name = "FILE")]
     pub affected: Vec<PathBuf>,
