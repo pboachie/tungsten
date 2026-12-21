@@ -7,7 +7,7 @@
  * sends and the phases around them (authentication, scheduler queueing, retry
  * backoff). They carry only bounded values: the API name and operation id
  * from the compiled descriptor, enumerated phases, outcomes, categories and
- * reasons, HTTP status codes, attempt numbers and durations. URLs, headers,
+ * reasons, HTTP status codes, attempt numbers, body sizes and durations. URLs, headers,
  * bodies, argument values, credentials, confirmation tokens, tenant labels
  * and error text are never part of an event, so there is nothing to redact.
  *
@@ -74,6 +74,10 @@ export interface TelemetryEvent {
   reason: TelemetryQueueReason | null;
   /** Attempts sent, on `operation.end`. */
   attempts: number | null;
+  /** Decoded body bytes read for a `call` operation's final answer, on
+   * `operation.end`; null for streams and downloads, and when there was no
+   * answer or its body was not read to the end. */
+  response_bytes: number | null;
 }
 
 /** Receives telemetry events. It is called synchronously on the request
@@ -241,6 +245,7 @@ export class TelemetrySpan {
       http_status: null,
       reason: null,
       attempts: null,
+      response_bytes: null,
       ...fields,
     });
   }
@@ -283,7 +288,7 @@ export class TelemetrySpan {
   }
 
   /** Emit `operation.end` once. */
-  end(error: FailureFields | null, cancelled: boolean, status: unknown): void {
+  end(error: FailureFields | null, cancelled: boolean, status: unknown, responseBytes: number | null = null): void {
     if (this.#ended) return;
     this.#ended = true;
     this.emit("operation.end", {
@@ -292,6 +297,7 @@ export class TelemetrySpan {
       category: categoryOf(error, telemetryOutcome(error, cancelled)),
       http_status: statusOf(status),
       attempts: this.#attempts,
+      response_bytes: responseBytes,
     });
   }
 }

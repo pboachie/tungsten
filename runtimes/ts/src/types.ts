@@ -608,7 +608,8 @@ export interface ClientOptions {
   /** Ordinary-response byte cap; default 4 MiB. Null/omitted inherits; a finite call override wins. */
   maxResponseBytes?: number | null;
   /** OAuth code/refresh responses only: 65,536 bytes by default. A positive
-   * safe integer overrides this owner limit; ordinary call limits do not. */
+   * safe integer overrides this owner limit; ordinary call limits do not.
+   * Client-credentials responses have a fixed limit of 1,048,576 bytes. */
   maxOAuthTokenResponseBytes?: number;
   /** Overrides the API's per-tier retry defaults (`ApiDescriptor.retries`)
    * field by field, for every tier. */

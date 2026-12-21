@@ -5,7 +5,7 @@
  */
 import type { BodyDescriptor, OperationDescriptor, ParamDescriptor } from "./types.js";
 import { UploadSource } from "./upload.js";
-import { binarySize, canonicalJson, isBinary, isBlob, isNamedBinary, isRecord, REDACTED, utf8 } from "./util.js";
+import { binarySize, bytesToBase64, canonicalJson, isBinary, isBlob, isNamedBinary, isRecord, REDACTED, utf8 } from "./util.js";
 import { isJsonMedia } from "./classify.js";
 
 /** Problem found while serializing an argument; becomes VALIDATION_FAILED. */
@@ -261,12 +261,35 @@ function multipartBlob(parts: FormPart[], boundary: string): Blob {
   return new Blob(chunks);
 }
 
+/** The hash material of one multipart value: a file is its content, name and
+ * type, as `{"$file": {"bytes", "name", "type"}}`, or `{"$bytes"}` without a
+ * name and type. The part's fallback name (its field) is not part of it. */
+async function fileMaterial(value: unknown): Promise<unknown> {
+  if (Array.isArray(value)) return Promise.all(value.map(fileMaterial));
+  const named = isNamedBinary(value);
+  if (!named && !isBinary(value)) return value;
+  const { data, filename, contentType } = named ? value : { data: value, filename: undefined, contentType: undefined };
+  const bytes = isBlob(data) ? new Uint8Array(await data.arrayBuffer()) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+  const name = filename ?? (typeof File !== "undefined" && data instanceof File ? data.name : null);
+  const type = contentType || (isBlob(data) && data.type) || null;
+  return name === null && type === null ? bytes : { $file: { bytes: bytesToBase64(bytes), name, type } };
+}
+
+/** The material of a multipart body, for `content_hash` keys. */
+async function multipartMaterial(value: Record<string, unknown>): Promise<string> {
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [key, field] of Object.entries(value)) out[key] = await fileMaterial(field);
+  return canonicalJson(out);
+}
+
 /** Encode `value` per the body descriptor. Throws `SerializationError` for
- * values the encoding cannot carry. */
+ * values the encoding cannot carry. With `hashed` false a multipart body has
+ * no `hashMaterial`, so its files are not read for one. */
 export async function encodeBody(
   descriptor: BodyDescriptor | null,
   value: unknown,
   redactDisplay: (display: unknown) => unknown,
+  hashed = true,
 ): Promise<EncodedBody> {
   if (value === undefined) return NO_BODY;
   const encoding = descriptor?.encoding ?? "json";
@@ -297,7 +320,12 @@ export async function encodeBody(
     case "form": {
       const params = new URLSearchParams(formPairs(value, parameter));
       const text = params.toString();
-      const raw = Object.fromEntries(params.entries());
+      // A repeated field is an array in sent order, so nothing sent is hidden.
+      const raw: Record<string, unknown> = Object.create(null);
+      for (const name of new Set(params.keys())) {
+        const values = params.getAll(name);
+        raw[name] = values.length === 1 ? values[0] : values;
+      }
       return {
         body: text,
         contentType: mediaType,
@@ -341,7 +369,7 @@ export async function encodeBody(
         }
         display[k] = Array.isArray(v) ? shown : shown[0];
       }
-      const hashMaterial = canonicalJson(value);
+      const hashMaterial = hashed ? await multipartMaterial(value) : null;
       if (parts.some((part) => part.headers.length > 0)) {
         // FormData cannot carry part headers: write the body.
         const boundary = `tungsten-${Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("")}`;

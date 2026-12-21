@@ -77,7 +77,7 @@ export class StreamBody {
       this.#timedOut = byDeadline ? "deadline" : "idle";
       this.#controller.abort();
       this.#cancelRead();
-    }, byDeadline ? Math.max(1, left) : this.#idleMs);
+    }, Math.min(MAX_TIMER_MS, byDeadline ? Math.max(1, left) : this.#idleMs));
     try {
       const chunk = await this.#reader.read();
       if (this.#timedOut !== null) return { kind: this.#timedOut === "idle" ? "timeout" : "deadline" };

@@ -12,6 +12,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 
+import { MAX_TIMER_MS } from "./protocol.js";
 import type { HttpEndpoint, HttpOptions } from "./types.js";
 
 /** What the HTTP endpoint needs from the server: a new connected session. */
@@ -126,7 +127,7 @@ export async function serveHttp(options: HttpOptions, factory: SessionFactory): 
     res.once("close", () => {
       entry.active -= 1;
       if (entry.active > 0 || idleMs === 0 || entry.closed || sessions.get(id) !== entry) return;
-      entry.idle = setTimeout(() => void drop(id, entry), idleMs);
+      entry.idle = setTimeout(() => void drop(id, entry), Math.min(MAX_TIMER_MS, idleMs));
       entry.idle.unref();
     });
   };

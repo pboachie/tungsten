@@ -100,14 +100,16 @@ export function createTungstenMcpServer(options: ServerOptions): TungstenMcpServ
     server.fallbackRequestHandler = async (request, extra) => {
       if (request.method !== "tools/call") throw new McpError(ErrorCode.MethodNotFound, "Method not found");
       const params = isRecord(request.params) ? request.params : {};
+      // The SDK aborts `extra.signal` when the client cancels the request and
+      // when the session closes; it then drops the result.
       const token = extra._meta?.progressToken;
-      if (token === undefined) return session.call(params.name, params.arguments);
+      if (token === undefined) return session.call(params.name, params.arguments, extra.signal);
       // A streamed tool call reports each event it collects (MCP progress
       // notifications); a failed notification never changes the call.
       const notify = (progress: number, message: string): void => {
         extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress, message } }).catch(() => undefined);
       };
-      return progressSink.run(notify, () => session.call(params.name, params.arguments));
+      return progressSink.run(notify, () => session.call(params.name, params.arguments, extra.signal));
     };
     server.onclose = () => {
       open.delete(server);

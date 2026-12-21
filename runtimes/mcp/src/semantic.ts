@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import type { Catalog } from "./catalog.js";
+import { MAX_TIMER_MS } from "./protocol.js";
 import { isRecord } from "./render.js";
 import type { Hit } from "./search.js";
 import type { EmbeddingsOptions } from "./types.js";
@@ -309,7 +310,7 @@ export function buildSemantic(config: EmbeddingsOptions | undefined, catalog: Ca
   const fusion = config.fusion === "weighted" ? "weighted" : "rrf";
   const weights = { bm25: nonNegativeOr(config.weights?.bm25, 1), embedding: nonNegativeOr(config.weights?.embedding, 1) };
   const k = positiveOr(config.rrfK, DEFAULT_RRF_K);
-  const timeoutMs = Math.floor(positiveOr(config.timeoutMs, DEFAULT_EMBED_TIMEOUT_MS));
+  const timeoutMs = Math.min(MAX_TIMER_MS, Math.floor(positiveOr(config.timeoutMs, DEFAULT_EMBED_TIMEOUT_MS)));
   const off = (why: string): Semantic => {
     warnings.push(`embedding search is off: ${why}`);
     return { unavailable: why, model: null, fusion, rank: async (_q, bm25) => bm25 };

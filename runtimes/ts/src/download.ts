@@ -12,7 +12,7 @@ import type { Diagnostic, ResponseMeta } from "./types.js";
 export interface TransferProgress {
   /** Body bytes received so far. */
   bytes: number;
-  /** The declared `Content-Length`, or null when the server sent none. */
+  /** `Download.contentLength`. */
   total: number | null;
 }
 
@@ -34,7 +34,9 @@ export type DownloadResult = { ok: true; value: { bytes: number }; meta: Respons
 export class Download {
   /** The answer's status, headers, request id and attempts. */
   readonly meta: ResponseMeta;
-  /** The declared `Content-Length`, or null. */
+  /** The declared `Content-Length`; null without one, and for a body with a
+   * `Content-Encoding`, whose length counts encoded bytes while the chunks
+   * are decoded. */
   readonly contentLength: number | null;
   /** The `Content-Type`, or null. */
   readonly contentType: string | null;
@@ -60,7 +62,7 @@ export class Download {
   ) {
     this.#body = body;
     this.meta = meta;
-    this.contentLength = declaredLength(meta.headers["content-length"]);
+    this.contentLength = encoded(meta.headers["content-encoding"]) ? null : declaredLength(meta.headers["content-length"]);
     this.contentType = meta.headers["content-type"] ?? null;
     this.filename = dispositionFilename(meta.headers["content-disposition"]);
     this.#maxBytes = maxBytes;
@@ -172,6 +174,11 @@ export class Download {
   }
 }
 
+/** Whether a `Content-Encoding` value names an encoding other than `identity`. */
+function encoded(value: string | undefined): boolean {
+  return value !== undefined && value.split(",").some((coding) => !["", "identity"].includes(coding.trim().toLowerCase()));
+}
+
 /** A `Content-Length` of digits only, else null. */
 export function declaredLength(value: string | undefined): number | null {
   if (value === undefined || !/^\d+$/.test(value.trim())) return null;
@@ -246,8 +253,9 @@ function extendedValue(value: string): string | null {
 
 /** The file name a `Content-Disposition` value suggests (`filename*`
  * before `filename`), reduced to a base name that cannot leave a
- * directory: the part after the last `/` or `\`, control characters
- * removed, spaces trimmed, at most 255 characters; null when nothing usable is
+ * directory: the part after the last `/` or `\`, each `:` (a Windows drive
+ * or stream separator) replaced by `_`, control characters removed, spaces
+ * trimmed, at most 255 characters; null when nothing usable is
  * left (empty, `.` or `..`). */
 export function dispositionFilename(value: string | undefined): string | null {
   if (value === undefined) return null;
@@ -255,7 +263,7 @@ export function dispositionFilename(value: string | undefined): string | null {
   const extended = params.get("filename*");
   const raw = (extended === undefined ? null : extendedValue(extended)) ?? params.get("filename");
   if (raw === undefined || raw === null) return null;
-  const base = raw.split(/[/\\]/).pop() ?? "";
+  const base = (raw.split(/[/\\]/).pop() ?? "").replaceAll(":", "_");
   // eslint-disable-next-line no-control-regex
   const spaces = /^ +| +$/g;
   const cleaned = [...base.replace(/[\u0000-\u001f\u007f]/g, "").replace(spaces, "")].slice(0, 255).join("").replace(spaces, "");

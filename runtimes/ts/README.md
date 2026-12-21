@@ -121,7 +121,9 @@ only the Stripe-compatible `t=,v1=` HMAC-SHA256 scheme (`v0` and other schemes
 are ignored). A payload whose arrays and objects nest more than 100 levels deep
 (`MAX_WEBHOOK_JSON_DEPTH`) is rejected as `payload_invalid`, as is one with a `\u` escape that is a lone
 surrogate or a number outside the double range. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. Its key is the event's
+string `id`, or `<t>.<sha256(body) hex>` without one, whichever rotated secret
+matched. Unreleased 0.2.0 only.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -165,7 +167,9 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 restart it. No attempt starts after it expires: the call fails with `code`
 `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once. When a retry of a mutation is
+interrupted or never reaches the server, the earlier attempt's `OUTCOME_UNKNOWN`
+is returned. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idleTimeoutMs`). A shared OAuth
 token refresh or idempotency-store write is not cancelled at the deadline, only
 no longer waited for, so other callers still get its result; it stays bounded by
@@ -198,7 +202,9 @@ before any byte is read, `code` `RESPONSE_TOO_LARGE`), by
 applies only to error bodies of a download. A body shorter than its
 `Content-Length`, a lost connection, an abort or a sink that throws
 (`SINK_FAILED`) ends it with a failure; for a mutation the failure says the call
-took effect. The connection and its scheduler capacity are held until the body
+took effect. For a body with a `Content-Encoding`, `contentLength` and the progress
+total are null and the declared length is not checked, because it counts encoded
+bytes. The connection and its scheduler capacity are held until the body
 ends, fails or `close()` is called. A download is never retried once its answer
 arrived and never resumed. `saveDownload(download, path, { overwrite })` from `@elysra/tungsten-runtime/node`
 writes a download to a file the caller chose: an exclusively created
@@ -208,8 +214,8 @@ arrived; on failure the partial file is removed and `path` is untouched. An exis
 set; it is checked again before the rename, but a file created in between can be
 replaced on platforms whose rename replaces. The parent directory must exist.
 `Download.filename` is the `Content-Disposition`
-name reduced to a base name without directory parts or control characters; it
-never chooses a destination.
+name reduced to a base name without directory parts or control characters, with
+`:` replaced by `_`; it never chooses a destination.
 
 Stream `collect({ maxBytes, maxMs })` accepts optional byte and time budgets. An
 unset budget defaults to 4 MiB or 60 seconds. The byte count uses UTF-8
@@ -299,8 +305,8 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 (`retry_backoff`). Each end carries `duration_ms` and an `outcome`: `ok`,
 `error` (with the diagnostic `category`), `cancelled`, `deadline_exceeded`, or
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
-API name, operation id, enumerated values, HTTP status codes, attempt numbers
-and durations: never URLs, headers, bodies, argument values, credentials,
+API name, operation id, enumerated values, HTTP status codes, attempt numbers,
+body sizes and durations: never URLs, headers, bodies, argument values, credentials,
 confirmation tokens, tenant labels or error text. The observer is called
 synchronously and never awaited; one that throws or rejects never changes the call.
 `MemoryTelemetryCollector` keeps the newest events up to a capacity (default 1024, at most
@@ -308,7 +314,9 @@ synchronously and never awaited; one that throws or rejects never changes the ca
 operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
-`cancelled`. Only a `call` operation's end carries the final `http_status`.
+`cancelled`. Only a `call` operation's end carries the final `http_status`
+and `response_bytes`, the decoded body bytes read for that answer (null for
+streams, downloads and calls without a response).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller
@@ -386,8 +394,13 @@ and limited to 32 owned jobs, retained until settlement.
 Code/refresh response bodies default to 65,536 bytes, independently of ordinary
 API call limits. `ClientOptions.maxOAuthTokenResponseBytes` accepts a positive
 safe integer for provider compatibility. The cap bounds decoded body bytes,
-not JSON decoder heap usage or a custom store's settlement time. Client-credentials
-response budgets are separate. Provider acceptance is application-specific.
+not JSON decoder heap usage or a custom store's settlement time.
+Client-credentials responses have a separate fixed cap of 1,048,576 decoded
+bytes. A larger one fails with `AUTH_FAILED`. A cached client-credentials token
+that the API answers with 401 is dropped, so the next call fetches a new one;
+the rejected request is not sent again. A refresh the token endpoint answers
+with 408, 425 or 429 fails the call but keeps the stored tokens; any other 4xx
+deletes them. Provider acceptance is application-specific.
 
 `lowLevelAuthorizationUrl` and `lowLevelExchangeCode` are explicit compatibility
 primitives for applications that independently implement PKCE, CSRF, callback

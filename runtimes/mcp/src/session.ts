@@ -30,6 +30,7 @@ import {
   truncate,
 } from "./render.js";
 import { progressSink } from "./progress.js";
+import { MAX_TIMER_MS } from "./protocol.js";
 import { ConcurrencyLimiter, runSandboxed, type SandboxEngine, type SandboxOutcome } from "./sandbox.js";
 import { bm25, suggest, type Hit } from "./search.js";
 import type { Ranking, Semantic } from "./semantic.js";
@@ -180,7 +181,7 @@ export class Session {
     const responseCap = options.maxResponseBytes;
     this.#maxResponseBytes = typeof responseCap === "number" && Number.isSafeInteger(responseCap) && responseCap > 0 ? responseCap : DEFAULT_MAX_RESPONSE_BYTES;
     this.#maxStreamBytes = positive(options.maxStreamBytes, DEFAULT_MAX_STREAM_BYTES);
-    this.#maxStreamMs = positive(options.maxStreamMs, DEFAULT_MAX_STREAM_MS);
+    this.#maxStreamMs = Math.min(MAX_TIMER_MS, positive(options.maxStreamMs, DEFAULT_MAX_STREAM_MS));
     const deadline = options.toolDeadlineMs;
     this.#deadlineMs = typeof deadline === "number" && Number.isFinite(deadline) && deadline > 0 ? deadline : null;
     let core: ClientCore | null = null;
@@ -197,8 +198,9 @@ export class Session {
   }
 
   /** Handle one `tools/call` with its raw `name` and `arguments`; never
-   * throws. Arguments may be an object or its JSON text. */
-  async call(name: unknown, args: unknown): Promise<CallToolResult> {
+   * throws. Arguments may be an object or its JSON text. Once `signal`
+   * aborts, requests in flight are cancelled and nothing more is sent. */
+  async call(name: unknown, args: unknown, signal?: AbortSignal): Promise<CallToolResult> {
     if (typeof name !== "string" || name === "") {
       return this.#failure(
         null,
@@ -230,7 +232,7 @@ export class Session {
       );
     }
     try {
-      return await this.#dispatch(name, parsed);
+      return await this.#dispatch(name, parsed, signal);
     } catch (error) {
       return this.#failure(
         null,
@@ -241,7 +243,7 @@ export class Session {
     }
   }
 
-  async #dispatch(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+  async #dispatch(name: string, args: Record<string, unknown>, signal: AbortSignal | undefined): Promise<CallToolResult> {
     const catalog = this.#catalog;
     if (name === "run_script" && this.#sandbox) {
       const bad = this.#checkArgs(name, args, { code: { type: "string", required: true } });
@@ -256,19 +258,19 @@ export class Session {
           }),
         );
       }
-      return await this.#runScript(args.code as string);
+      return await this.#runScript(args.code as string, signal);
     }
     if (catalog.mode === "discrete") {
       if (name === "preview" && catalog.tools.some((t) => t.safety !== "read_only")) {
         const bad = this.#checkArgs(name, args, { tool: { type: "string", required: true }, arguments: { type: "object" } });
         if (bad) return bad;
         const tool = this.#lookup(args.tool as string, "tool", name);
-        return "content" in tool ? tool : await this.#preview(tool, args.arguments);
+        return "content" in tool ? tool : await this.#preview(tool, args.arguments, signal);
       }
       const tool = catalog.byName.get(name);
       if (!tool) return this.#unknownTool(name);
       const prepared = this.#prepare(tool, args);
-      return this.#render(tool, await this.#execute(prepared), prepared);
+      return this.#render(tool, await this.#execute(prepared, signal), prepared);
     }
     if (name === "invoke_read" && !catalog.tools.some((t) => t.safety === "read_only")) return this.#unknownTool(name);
     switch (name) {
@@ -303,9 +305,9 @@ export class Session {
             tool,
           );
         }
-        if (name === "preview") return this.#withToolMeta(await this.#preview(tool, args.arguments), tool);
+        if (name === "preview") return this.#withToolMeta(await this.#preview(tool, args.arguments, signal), tool);
         const prepared = this.#prepare(tool, args.arguments);
-        return this.#withToolMeta(this.#render(tool, await this.#execute(prepared), prepared), tool);
+        return this.#withToolMeta(this.#render(tool, await this.#execute(prepared, signal), prepared), tool);
       }
       case "list_clusters": {
         const bad = this.#checkArgs(name, args, {});
@@ -554,13 +556,14 @@ export class Session {
     return prepared;
   }
 
-  #callOptions(prepared: Prepared, withConfirm: boolean): CallOptions {
+  #callOptions(prepared: Prepared, withConfirm: boolean, signal: AbortSignal | undefined): CallOptions {
     // Only preview tokens are forwarded, so the runtime must not offer `true`.
     const opts: CallOptions = { allowConfirmTrue: false, maxResponseBytes: this.#maxResponseBytes };
     // A non-string key is passed through so the runtime reports it.
     if (prepared.idempotencyKey !== undefined && prepared.idempotencyKey !== null) opts.idempotencyKey = prepared.idempotencyKey as string;
     if (withConfirm && prepared.confirm !== undefined) opts.confirm = prepared.confirm;
     if (this.#deadlineMs !== null) opts.deadlineMs = this.#deadlineMs;
+    if (signal !== undefined) opts.signal = signal;
     return opts;
   }
 
@@ -597,12 +600,29 @@ export class Session {
     return { op };
   }
 
-  async #execute(prepared: Prepared): Promise<Outcome> {
+  async #execute(prepared: Prepared, signal: AbortSignal | undefined): Promise<Outcome> {
+    const outcome = await this.#run(prepared, signal);
+    if (signal?.aborted && !outcome.ok && prepared.tool.safety !== "read_only") this.#reportCancelled(outcome.error);
+    return outcome;
+  }
+
+  /** The client gets no result for a cancelled call, so a mutation that may
+   * have taken effect is reported to the API client's `onDiagnostic`. */
+  #reportCancelled(error: Diagnostic): void {
+    if (error.category !== "OUTCOME_UNKNOWN") return;
+    try {
+      this.#core?.options.onDiagnostic?.(error);
+    } catch {
+      // A failing observer never changes the call.
+    }
+  }
+
+  async #run(prepared: Prepared, signal: AbortSignal | undefined): Promise<Outcome> {
     if (prepared.invalid) return { ok: false, error: prepared.invalid };
     const target = this.#resolve(prepared.tool);
     if ("error" in target) return target.error;
     const core = this.#core as ClientCore;
-    const opts = this.#callOptions(prepared, true);
+    const opts = this.#callOptions(prepared, true, signal);
     const args = prepared.args as Record<string, unknown>;
     let result: Result<unknown>;
     if ("macro" in target) {
@@ -722,13 +742,13 @@ export class Session {
     return this.#success(structured, lines);
   }
 
-  async #preview(tool: CatalogTool, raw: unknown): Promise<CallToolResult> {
+  async #preview(tool: CatalogTool, raw: unknown, signal: AbortSignal | undefined): Promise<CallToolResult> {
     const prepared = this.#prepare(tool, raw);
     if (prepared.invalid) return this.#failure(tool, prepared.invalid);
     const target = this.#resolve(tool);
     if ("error" in target) return this.#render(tool, target.error, prepared);
     const core = this.#core as ClientCore;
-    const opts = this.#callOptions(prepared, false);
+    const opts = this.#callOptions(prepared, false, signal);
     const args = prepared.args as Record<string, unknown>;
     const result: Result<PreviewResult> =
       "macro" in target ? await core.previewMacro(target.macro, args, opts) : await core.preview(target.op, args, opts);
@@ -881,15 +901,15 @@ export class Session {
   // -------------------------------------------------------------- sandbox
 
   /** One client call from a script, through the same handlers as MCP calls. */
-  async #scriptCall(method: "invoke" | "preview", name: unknown, args: unknown): Promise<{ ok: boolean; [key: string]: unknown }> {
+  async #scriptCall(method: "invoke" | "preview", name: unknown, args: unknown, signal: AbortSignal | undefined): Promise<{ ok: boolean; [key: string]: unknown }> {
     const toolName = typeof name === "string" ? name : String(name);
     const tool = this.#lookup(toolName, "name", method);
     let result: CallToolResult;
     if ("content" in tool) result = tool;
-    else if (method === "preview") result = await this.#preview(tool, args);
+    else if (method === "preview") result = await this.#preview(tool, args, signal);
     else {
       const prepared = this.#prepare(tool, args);
-      result = this.#render(tool, await this.#execute(prepared), prepared);
+      result = this.#render(tool, await this.#execute(prepared, signal), prepared);
     }
     const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
     return result.isError ? { ok: false, error: result.structuredContent, text } : { ok: true, value: result.structuredContent ?? null, text };
@@ -897,7 +917,7 @@ export class Session {
 
   #scripts = { running: 0, limit: 1 };
 
-  async #runScript(code: string): Promise<CallToolResult> {
+  async #runScript(code: string, signal: AbortSignal | undefined): Promise<CallToolResult> {
     const sandbox = this.#sandbox as SandboxConfig;
     this.#scripts.limit = sandbox.maxConcurrent;
     const slot = sandbox.limiter.acquire(this.#scripts);
@@ -913,13 +933,13 @@ export class Session {
       );
     }
     try {
-      return await this.#runScriptSlot(code, sandbox);
+      return await this.#runScriptSlot(code, sandbox, signal);
     } finally {
       slot.release();
     }
   }
 
-  async #runScriptSlot(code: string, sandbox: SandboxConfig): Promise<CallToolResult> {
+  async #runScriptSlot(code: string, sandbox: SandboxConfig, signal: AbortSignal | undefined): Promise<CallToolResult> {
     // Both engines reach the API exclusively through this session's RPC
     // handlers. The sandbox itself needs no network permission or API host.
     const outcome: SandboxOutcome = await runSandboxed({
@@ -929,7 +949,8 @@ export class Session {
       timeoutMs: sandbox.timeoutMs,
       memoryMb: sandbox.memoryMb,
       maxCalls: sandbox.maxCalls,
-      call: (method, name, args) => this.#scriptCall(method, name, args),
+      signal,
+      call: (method, name, args) => this.#scriptCall(method, name, args, signal),
       refuse: () => ({
         ok: false,
         error: envelope("run_script", "VALIDATION_FAILED", {

@@ -299,7 +299,12 @@ export async function saveDownload(download: Download, path: string, options?: S
   let result: DownloadResult;
   try {
     result = await download.writeTo(async (chunk) => {
-      await handle.write(chunk);
+      // One write may store fewer bytes than asked (a full disk or quota).
+      for (let at = 0; at < chunk.byteLength; ) {
+        const { bytesWritten } = await handle.write(chunk, at, chunk.byteLength - at);
+        if (bytesWritten === 0) throw new Error("short write");
+        at += bytesWritten;
+      }
     });
     if (result.ok) await handle.sync();
   } catch (error) {

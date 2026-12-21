@@ -649,7 +649,8 @@ export class OAuthSession {
       const error = new TokenError(
         `The OAuth2 token endpoint for ${scheme} answered HTTP ${outcome.status}${named}; check the code or refresh token, client credentials and redirect URI.`,
       );
-      error.rejected = outcome.status >= 400 && outcome.status < 500;
+      // A timeout or rate limit says nothing about the grant: the tokens stay.
+      error.rejected = outcome.status >= 400 && outcome.status < 500 && ![408, 425, 429].includes(outcome.status);
       throw error;
     }
     const access = getPath(decoded.value, "access_token");
