@@ -9,9 +9,9 @@ changes.
 
 ## [Unreleased]
 
-Work merged to `main` after the 0.1.3 release and not shipped in the
-security-only 0.1.4, 0.1.5 and 0.1.6 releases. Items marked experimental may
-change before they are promoted.
+Most of the features below were already in the 0.1.6 packages, whose notes
+described only their security fixes. 0.2.0 is the first release to document and
+support them. Items marked experimental may change before they are promoted.
 
 ### Added
 

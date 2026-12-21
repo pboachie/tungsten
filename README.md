@@ -12,7 +12,7 @@
 
 </div>
 
-tungsten is a deterministic compiler written in Rust. It reads one API description — an OpenAPI 3.0 or 3.1 document (JSON or YAML), a Swagger 2.0 document, a Postman Collection v2.1 file, a saved cURL command, an HTTP request file (`.http`/`.rest`), a HAR 1.2 capture or an endpoint manifest with JSON Schema 2020-12 models — plus two small manifests, builds one typed intermediate representation (IR), and emits TypeScript, Python, Rust, Go, Java, Kotlin, C#, F#, Dart and Ruby SDKs, a Rust command-line client, an MCP server, browser WebMCP tools and LLM-oriented docs. Documents are parsed locally; optional HTTP/Git acquisition pins the downloaded source for verified offline reuse. Every emitted client is built for an autonomous caller: failures are instructions, side effects are never duplicated, and irreversible calls need an explicit confirmation. See [Supported inputs](#supported-inputs) for the exact alternatives, their limits and the review each requires.
+tungsten is a deterministic compiler written in Rust. It reads one API description — an OpenAPI 3.0, 3.1 or 3.2 document (JSON or YAML), a Swagger 2.0 document, a Postman Collection v2.1 file, a saved cURL command, an HTTP request file (`.http`/`.rest`), a HAR 1.2 capture or an endpoint manifest with JSON Schema 2020-12 models — plus two small manifests, builds one typed intermediate representation (IR), and emits TypeScript, Python, Rust, Go, Java, Kotlin, C#, F#, Dart and Ruby SDKs, a Rust command-line client, an MCP server, browser WebMCP tools and LLM-oriented docs. Documents are parsed locally; optional HTTP/Git acquisition pins the downloaded source for verified offline reuse. Every emitted client is built for an autonomous caller: failures are instructions, side effects are never duplicated, and irreversible calls need an explicit confirmation. See [Supported inputs](#supported-inputs) for the exact alternatives, their limits and the review each requires.
 
 Read the documentation at [pboachie.github.io/tungsten](https://pboachie.github.io/tungsten/).
 
@@ -226,24 +226,20 @@ Runtime installation and toolchain notes per target:
 | `webmcp` | Node 22 to build; compatible browser to run | `@elysra/tungsten-webmcp` and the generated TypeScript SDK |
 | `docs` | None beyond the compiler | No runtime dependency |
 
-These targets are implemented in source. Starting with 0.1.3,
-compiler and runtime package versions advance together with the release tag.
-Generated packages default to compatible 0.1.6 runtime floors; an explicit
-`runtime` setting remains yours to qualify. The earlier 0.1.2 release has
+Compiler and runtime package versions advance together with the release tag.
+Generated packages default to the runtime versions released with the compiler
+that generated them; an explicit `runtime` setting remains yours to qualify. The earlier 0.1.2 release has
 independently versioned non-npm runtime sources. Use the matching source checkout
 when a registry artifact is unavailable: source version metadata is not evidence
-of publication. Published 0.1.3 packages are available for npm, Python, Rust, Java,
-C# and Ruby, and 0.1.2 packages remain available; use the explicit
+of publication. The [runtime packages](#runtime-packages) table lists what is
+published; use the explicit
 [released-consumer overrides](#released-012-consumers) below to stay on 0.1.2. Go also has a
-[matching-source route](runtimes/go/README.md) for stable consumers. Its `v0.1.3`
-module has a verified Apache-2.0 archive; the older stable-commit
-pseudo-version's archive notice differs, as explained in that guide.
+[matching-source route](runtimes/go/README.md).
 Target `runtime_path` values resolve from the generated package or crate
 directory; see the target's installation guidance.
 
-Kotlin, F# and Dart are 0.1.3 targets. They require the 0.1.3 or newer
-compiler and matching wrapper/core runtime sources; the 0.1.2 compiler
-does not generate these targets.
+Kotlin, F# and Dart need the 0.1.3 or newer compiler. The Dart runtime is not
+on pub.dev yet, so set `runtime_path` to the matching `runtimes/dart` source.
 
 Targets and the mock server (`tungsten mock`) share one IR. Generated-package and contract checks exercise each language, but source availability and passing shared scenarios do not establish complete validation, protocol or distribution parity. Unsupported features can vary by target. Review all compiler diagnostics: `--strict` rejects warnings, including unsupported `if`/`then`/`else` constraints, but informational diagnostics can still describe other unsupported features. Local checks do not establish live API acceptance or registry installation readiness.
 
@@ -251,10 +247,9 @@ Targets and the mock server (`tungsten mock`) share one IR. Generated-package an
 
 Install the compiler first. The [runtime packages below](#runtime-packages)
 support generated output; they do not install the `tungsten` compiler command.
-The latest published compiler release is [v0.1.3](https://github.com/pboachie/tungsten/releases/tag/v0.1.3),
-published October 19, 2026, and includes HTTP/Git inputs and Python 3.10/3.11
-compatibility. This branch can contain changes after that release; see the
-Unreleased section of the [changelog](CHANGELOG.md).
+[GitHub Releases](https://github.com/pboachie/tungsten/releases/latest) shows
+the latest published compiler. This branch can contain changes after it; see the
+[changelog](CHANGELOG.md).
 
 Prebuilt binaries for Linux, macOS and Windows are attached to each [GitHub release](https://github.com/pboachie/tungsten/releases). The installer checks the archive against the release's `SHA256SUMS` before it installs anything:
 
@@ -299,11 +294,10 @@ On Linux the `musl` archives (the installer default) are statically linked and
 avoid a glibc dependency. Prefer them on older distributions. The published
 **v0.1.2** `gnu` archives (`TUNGSTEN_LIBC=gnu`) require glibc **2.34 on x86_64**
 and **2.39 on aarch64**, as verified from their required symbol versions. Check
-your architecture and glibc version before selecting a stable GNU archive:
-`install.sh` currently checks only a 2.34 floor and does not enforce the stable
-aarch64 archive's higher requirement. The 0.1.3 release targets
-a common glibc 2.34 floor for both architectures; that target does not describe
-the published v0.1.2 binaries.
+your architecture and glibc version before selecting a GNU archive:
+`install.sh` checks only a 2.34 floor and does not enforce the v0.1.2
+aarch64 archive's higher requirement. Releases from 0.1.3 onward target
+a common glibc 2.34 floor for both architectures.
 
 Release archives, the Homebrew formula, the winget manifests and the `ghcr.io/pboachie/tungsten` container image carry build provenance attestations. To verify them with the GitHub CLI:
 
@@ -329,7 +323,7 @@ Or build from source, with Rust 1.95 or newer (the repository pins 1.97.0 in [`r
 ```sh
 git clone https://github.com/pboachie/tungsten
 cd tungsten
-git checkout v0.1.3                        # latest release
+git checkout v0.2.0                        # a release tag
 cargo install --path crates/tungsten-cli   # installs the `tungsten` binary
 tungsten doctor                            # reports optional tools (node, python3, uv, formatters)
 ```
@@ -426,15 +420,19 @@ load on Node 20 because it needs `module.stripTypeScriptTypes` (Node 22.13 or
 
 | Output | Runtime package | Install the published runtime |
 |---|---|---|
-| TypeScript SDK | [`@elysra/tungsten-runtime`](https://www.npmjs.com/package/@elysra/tungsten-runtime) | `npm install --save-exact @elysra/tungsten-runtime@0.1.3` |
-| MCP server | [`@elysra/tungsten-mcp`](https://www.npmjs.com/package/@elysra/tungsten-mcp) | `npm install --save-exact @elysra/tungsten-mcp@0.1.3` |
-| Browser WebMCP | [`@elysra/tungsten-webmcp`](https://www.npmjs.com/package/@elysra/tungsten-webmcp) | `npm install --save-exact @elysra/tungsten-webmcp@0.1.3` |
-| Python SDK | [`tungsten-runtime`](https://pypi.org/project/tungsten-runtime/) | `python -m pip install tungsten-runtime==0.1.3` |
-| Rust SDK | [`tungsten-runtime`](https://crates.io/crates/tungsten-runtime) | `cargo add tungsten-runtime@0.1.3` |
-| Rust CLI | [`tungsten-cli-kit`](https://crates.io/crates/tungsten-cli-kit) | `cargo add tungsten-cli-kit@0.1.3` |
-| Java SDK | [`io.github.pboachie.tungsten:tungsten-runtime`](https://central.sonatype.com/artifact/io.github.pboachie.tungsten/tungsten-runtime/0.1.3) | `mvn dependency:get -Dartifact=io.github.pboachie.tungsten:tungsten-runtime:0.1.3` |
-| C# SDK | [`Tungsten.Runtime`](https://www.nuget.org/packages/Tungsten.Runtime/0.1.3) | `dotnet add package Tungsten.Runtime --version 0.1.3` |
-| Ruby SDK | [`tungsten-runtime`](https://rubygems.org/gems/tungsten-runtime/versions/0.1.3) | `gem install tungsten-runtime --version 0.1.3` |
+| TypeScript SDK | [`@elysra/tungsten-runtime`](https://www.npmjs.com/package/@elysra/tungsten-runtime) | `npm install --save-exact @elysra/tungsten-runtime@0.2.0` |
+| MCP server | [`@elysra/tungsten-mcp`](https://www.npmjs.com/package/@elysra/tungsten-mcp) | `npm install --save-exact @elysra/tungsten-mcp@0.2.0` |
+| Browser WebMCP | [`@elysra/tungsten-webmcp`](https://www.npmjs.com/package/@elysra/tungsten-webmcp) | `npm install --save-exact @elysra/tungsten-webmcp@0.2.0` |
+| Python SDK | [`tungsten-runtime`](https://pypi.org/project/tungsten-runtime/) | `python -m pip install tungsten-runtime==0.2.0` |
+| Rust SDK | [`tungsten-runtime`](https://crates.io/crates/tungsten-runtime) | `cargo add tungsten-runtime@0.2.0` |
+| Rust CLI | [`tungsten-cli-kit`](https://crates.io/crates/tungsten-cli-kit) | `cargo add tungsten-cli-kit@0.2.0` |
+| Java SDK | [`io.github.pboachie.tungsten:tungsten-runtime`](https://central.sonatype.com/artifact/io.github.pboachie.tungsten/tungsten-runtime/0.2.0) | `mvn dependency:get -Dartifact=io.github.pboachie.tungsten:tungsten-runtime:0.2.0` |
+| Kotlin SDK | [`io.github.pboachie.tungsten:tungsten-runtime-kotlin`](https://central.sonatype.com/artifact/io.github.pboachie.tungsten/tungsten-runtime-kotlin/0.2.0) | `mvn dependency:get -Dartifact=io.github.pboachie.tungsten:tungsten-runtime-kotlin:0.2.0` |
+| Kotlin SDK with coroutines | [`io.github.pboachie.tungsten:tungsten-runtime-kotlin-coroutines`](https://central.sonatype.com/artifact/io.github.pboachie.tungsten/tungsten-runtime-kotlin-coroutines/0.2.0) | `mvn dependency:get -Dartifact=io.github.pboachie.tungsten:tungsten-runtime-kotlin-coroutines:0.2.0` |
+| C# SDK | [`Tungsten.Runtime`](https://www.nuget.org/packages/Tungsten.Runtime/0.2.0) | `dotnet add package Tungsten.Runtime --version 0.2.0` |
+| F# SDK | [`Tungsten.Runtime.FSharp`](https://www.nuget.org/packages/Tungsten.Runtime.FSharp/0.2.0) | `dotnet add package Tungsten.Runtime.FSharp --version 0.2.0` |
+| Ruby SDK | [`tungsten-runtime`](https://rubygems.org/gems/tungsten-runtime/versions/0.2.0) | `gem install tungsten-runtime --version 0.2.0` |
+| Go SDK | [`github.com/pboachie/tungsten/runtimes/go`](https://pkg.go.dev/github.com/pboachie/tungsten/runtimes/go) | `go get github.com/pboachie/tungsten/runtimes/go@v0.2.0` |
 
 Verify a TypeScript runtime installation with
 `node --input-type=module -e 'import("@elysra/tungsten-runtime").then(() => console.log("runtime ready"))'`,
@@ -442,10 +440,9 @@ or Python with `python -c 'import tungsten_runtime; print("runtime ready")'`.
 Then install and build your generated package as its README describes. These
 runtime imports do not generate a client or call an API.
 
-Published 0.1.2 packages do not satisfy dependencies on 0.1.3 runtime
-capabilities; use the 0.1.3 packages above, or matching runtime source as in the
-quickstart below. Go supports matching stable source and the `v0.1.3` module. See
-the [Rust installation](runtimes/rust/README.md) and
+Older packages do not provide every capability that newer generated code uses;
+use the packages of the same release as your compiler, or matching runtime source
+as in the quickstart below. See the [Rust installation](runtimes/rust/README.md) and
 [Go installation options](runtimes/go/README.md). Runtime libraries do not install
 the Tungsten compiler. The [runnable gallery](examples/README.md)
 shows complete installation and first-use flows for each output.
@@ -477,9 +474,9 @@ consumers use those packages without a runtime source checkout.
 
 The [stable Rust source recipe](runtimes/rust/README.md#stable-012-sdk-and-cli-from-source)
 uses the unchanged `v0.1.2` checkout for both Rust crates. This source route
-remains valid and does not require a 0.1.3 upgrade; the 0.1.3 crates are also
-available from crates.io. Newer compiler features require matching runtime source or
-the 0.1.3 packages; Python 3.10/3.11 output belongs to the 0.1.3 route. Generated SDK compatibility still needs qualification against
+remains valid and does not require an upgrade; newer crates are also
+available from crates.io. Newer compiler features, such as Python 3.10/3.11
+output, need the matching newer runtime. Generated SDK compatibility still needs qualification against
 your own API and deployment.
 
 For Go, build the external emitter from `v0.1.2` and set `runtime_path` to that
@@ -494,7 +491,7 @@ Install the compiler above first. This walkthrough uses Python 3.12 or newer and
 require Node 22 or newer. Installing the compiler does not install generated
 SDKs or their language runtimes.
 
-This walkthrough continues from the 0.1.3 source installation above, using the same
+This walkthrough continues from the source installation above, using the same
 checkout for the compiler and runtime. From that `tungsten` directory, set
 its absolute path and create a separate project. If you installed a release
 binary, obtain its matching source archive from the release first:
@@ -592,7 +589,7 @@ uninterruptible callbacks retain capacity until completion and late results are
 rejected, without a hard settlement deadline. OS resolver cancellation depends on
 the platform.
 
-Migrating to the total deadline (unreleased 0.2.0): `timeoutMs` and its
+Migrating to the total deadline (0.2.0): `timeoutMs` and its
 equivalents keep their meaning. They bound one attempt, so retries, backoff,
 authentication, pages and verification can together take several times as long.
 To bound what a caller waits for one logical call, set the new opt-in total
@@ -1133,7 +1130,7 @@ targets:
   typescript:
     package: '@example/sdk'
     version: '1.0.0'
-    runtime: '^0.1.3'
+    runtime: '^0.2.0'
     dependencies:
       yaml: '^2'
 ```
@@ -1318,7 +1315,7 @@ The CLI that tungsten generates for a Rust target has its own exit codes (0 succ
 
 ## Project status
 
-tungsten is **early-stage**. Ten SDK targets, the generated Rust CLI, MCP, WebMCP, docs and the mock server are implemented. Validation is target-specific; do not infer that every target has the same live pilot coverage or published runtime packages. Check the [GitHub releases](https://github.com/pboachie/tungsten/releases) for available compiler binaries and matching sources. The quickstart installs a runtime from matching source and does not require registry publication; from 0.1.3, compiler and runtime source versions follow the release tag together. Expect breaking changes to manifests, the IR and generated code between releases. Open an issue if a target limitation blocks you.
+tungsten is **early-stage**. Ten SDK targets, the generated Rust CLI, MCP, WebMCP, docs and the mock server are implemented. Validation is target-specific; do not infer that every target has the same live pilot coverage or published runtime packages. Check the [GitHub releases](https://github.com/pboachie/tungsten/releases) for available compiler binaries and matching sources. The quickstart installs a runtime from matching source and does not require registry publication; compiler and runtime source versions follow the release tag together. Expect breaking changes to manifests, the IR and generated code between releases. Open an issue if a target limitation blocks you.
 
 The test suite, conformance corpus and design documents live in a separate maintainers' repository, which runs against every pull request. This repository is source only.
 
@@ -1347,10 +1344,9 @@ Supported values are `"3.10"`, `"3.11"` and `"3.12"` (the default). Both
 Pydantic and `models: dataclasses` support these modes. Compatibility output
 uses `typing_extensions` aliases and retains forward references, validation
 and transport behavior. The matching runtime supports Python 3.10 and newer;
-compatibility clients require `tungsten-runtime>=0.1.3,<0.2.0`, including when
+compatibility clients require `tungsten-runtime>=0.1.3`, including when
 an explicit runtime specifier is supplied. A `runtime_path` checkout must
-contain this compatibility support. Publishing the matching runtime remains
-part of the coordinated release.
+contain this compatibility support.
 
 Public CI builds the runtime sdist and wheel on the latest patch of CPython
 3.10, 3.11, 3.12, 3.13, 3.14 and 3.15 (macOS and Windows on 3.14), and
