@@ -304,7 +304,7 @@ final class FileIdempotencyStore implements AtomicIdempotencyStore {
           await file.close();
         }
         return token;
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
         if (created) {
           // The lease is this call's own, but not yet complete: remove it.
           try {
@@ -315,9 +315,11 @@ final class FileIdempotencyStore implements AtomicIdempotencyStore {
           rethrow;
         }
         // Another owner, including an incomplete or abandoned lease, is
-        // never reclaimed; any other failure to create it is final.
-        if (await FileSystemEntity.type(_lease, followLinks: false) ==
-            FileSystemEntityType.notFound) {
+        // never reclaimed; any other failure to create it is final. A lease
+        // that existed and is gone by now was released: try again.
+        if (error is! PathExistsException &&
+            await FileSystemEntity.type(_lease, followLinks: false) ==
+                FileSystemEntityType.notFound) {
           rethrow;
         }
       }
