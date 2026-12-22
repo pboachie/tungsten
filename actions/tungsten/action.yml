@@ -16,7 +16,7 @@ author: pboachie
 inputs:
   version:
     description: >-
-      The tungsten release to install, for example `0.1.3` (no default: pin it).
+      The tungsten release to install, for example `0.1.6` (no default: pin it).
     required: true
   projects:
     description: >-
@@ -145,7 +145,7 @@ runs:
           exit 1
         fi
         if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-          echo "::error title=tungsten::input 'version' must be a release version such as 0.1.3"
+          echo "::error title=tungsten::input 'version' must be a release version such as 0.1.6"
           exit 1
         fi
         version="v${INPUT_VERSION#v}"
@@ -197,10 +197,41 @@ runs:
         TUNGSTEN: ${{ steps.install.outputs.bin-dir }}/tungsten
       run: |
         set -euo pipefail
+        # Most of what this step prints comes from the checked-out tree: file
+        # names, manifest values, diagnostics, git messages. Any of it could
+        # hold a line that the runner takes for a workflow command, so command
+        # processing is stopped for the whole step, and resumed only for the
+        # step's own commands. The word that resumes it is random and not
+        # exported, so no tool knows it.
+        # One stream: the runner reads stdout and stderr separately, and a
+        # line of one could pass a stop or a resume of the other.
+        exec 2>&1
+        random() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
+        resume_word=$(random)
+        export -n resume_word
+        echo "::stop-commands::$resume_word"
+        trap 'echo "::$resume_word::" >&2' EXIT
+        commands() { # commands LINE...: workflow commands of this step
+          printf '%s\n' "::$resume_word::" "$@" "::stop-commands::$resume_word" >&2
+        }
+        escape() { # escape TEXT: TEXT as the data of a workflow command
+          local text=${1//\%/%25}
+          text=${text//$'\r'/%0D}
+          printf '%s' "${text//$'\n'/%0A}"
+        }
+        annotation() { # annotation LEVEL TITLE MESSAGE: one workflow command
+          local title
+          title=$(escape "$2")
+          title=${title//:/%3A}
+          printf '%s' "::$1 title=${title//,/%2C}::$(escape "$3")"
+        }
+        error() { # error TITLE MESSAGE
+          commands "$(annotation error "$1" "$2")"
+        }
         bool() { # bool NAME VALUE: print true or false, fail on anything else
           case "$2" in
             true | false) printf '%s' "$2" ;;
-            *) echo "::error title=tungsten::input '$1' must be true or false, not '$2'" >&2; return 1 ;;
+            *) error tungsten "input '$1' must be true or false, not '$2'"; return 1 ;;
           esac
         }
         run_check=$(bool check "$INPUT_CHECK")
@@ -210,7 +241,7 @@ runs:
         allow_external=$(bool allow-external "$INPUT_ALLOW_EXTERNAL")
         case "$INPUT_LOCK_CHECK" in
           auto | true | false) ;;
-          *) echo "::error title=tungsten::input 'lock-check' must be auto, true or false"; exit 1 ;;
+          *) error tungsten "input 'lock-check' must be auto, true or false"; exit 1 ;;
         esac
 
         # A pull request can change the manifest, and an external target's
@@ -218,10 +249,10 @@ runs:
         # or under pull_request_target, whatever the input says.
         if [ "$allow_external" = true ]; then
           if [ "$EVENT_NAME" = pull_request_target ]; then
-            echo "::warning title=tungsten::allow-external ignored on pull_request_target"
+            commands "$(annotation warning tungsten "allow-external ignored on pull_request_target")"
             allow_external=false
           elif [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" != "$REPOSITORY" ]; then
-            echo "::warning title=tungsten::allow-external ignored for a pull request from a fork"
+            commands "$(annotation warning tungsten "allow-external ignored for a pull request from a fork")"
             allow_external=false
           fi
         fi
@@ -249,18 +280,20 @@ runs:
           n=$((n + 1))
           log="${name// --/-}"
           log="$log_dir/$n-${log//[^A-Za-z0-9.-]/-}.log"
-          echo "::group::tungsten $name ($project)"
+          commands "::group::$(escape "tungsten $name ($project)")"
           set +e
           "$@" 2>&1 | tee "$log"
           status=${PIPESTATUS[0]}
           set -e
-          echo "::endgroup::"
+          # The next command needs a line of its own.
+          [ ! -s "$log" ] || [ "$(tail -c 1 "$log" | wc -l)" -eq 1 ] || echo
           if [ "$status" -eq 0 ]; then
+            commands "::endgroup::"
             rows+=("| \`$project\` | \`$name\` | passed |")
           else
             failed+=("$project: $name")
             rows+=("| \`$project\` | \`$name\` | failed (exit $status) |")
-            echo "::error title=tungsten $name failed::$project: exit status $status; see the log above or $log"
+            commands "::endgroup::" "$(annotation error "tungsten $name failed" "$project: exit status $status; see the log above or $log")"
           fi
         }
 
@@ -276,7 +309,7 @@ runs:
         inside() { # inside INPUT PATH: refuse a path outside the working directory
           case "$2" in
             -* | /* | .. | ../* | */.. | */../*)
-              echo "::error title=tungsten::$1 '$2' must be a relative path inside the working directory"
+              error tungsten "$1 '$2' must be a relative path inside the working directory"
               exit 1 ;;
           esac
         }
@@ -287,14 +320,14 @@ runs:
         selection="projects"
         if [ -n "$INPUT_WORKSPACE" ]; then
           if [ "$INPUT_PROJECTS" != "." ]; then
-            echo "::error title=tungsten::set either 'projects' or 'workspace', not both"
+            error tungsten "set either 'projects' or 'workspace', not both"
             exit 1
           fi
           inside workspace "$INPUT_WORKSPACE"
-          [ -d "$INPUT_WORKSPACE" ] || { echo "::error title=tungsten::workspace '$INPUT_WORKSPACE' is not a directory"; exit 1; }
+          [ -d "$INPUT_WORKSPACE" ] || { error tungsten "workspace '$INPUT_WORKSPACE' is not a directory"; exit 1; }
           ws_args=()
           while IFS= read -r id; do
-            case "$id" in -*) echo "::error title=tungsten::project id '$id' must not start with '-'"; exit 1 ;; esac
+            case "$id" in -*) error tungsten "project id '$id' must not start with '-'"; exit 1 ;; esac
             ws_args+=(--project "$id")
           done < <(lines "$INPUT_WORKSPACE_PROJECTS")
           affected=()
@@ -304,22 +337,28 @@ runs:
           done < <(lines "$INPUT_AFFECTED_FILES")
           if printf '%s' "$INPUT_AFFECTED_BASE" | grep -Eq '^0+$'; then
             # github.event.before of a new branch: no base, check every project.
-            echo "::notice title=tungsten::affected-base is all zeros (a new branch); checking every selected project"
+            commands "$(annotation notice tungsten "affected-base is all zeros (a new branch); checking every selected project")"
             INPUT_AFFECTED_BASE=
           fi
           if [ -n "$INPUT_AFFECTED_BASE" ]; then
             if ! printf '%s' "$INPUT_AFFECTED_BASE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
-              echo "::error title=tungsten::input 'affected-base' must be a commit SHA or a ref name"
+              error tungsten "input 'affected-base' must be a commit SHA or a ref name"
               exit 1
             fi
             if ! git rev-parse --verify --quiet "$INPUT_AFFECTED_BASE^{commit}" > /dev/null; then
-              echo "::error title=tungsten::affected-base '$INPUT_AFFECTED_BASE' is not in the checkout; check out with fetch-depth: 0"
+              error tungsten "affected-base '$INPUT_AFFECTED_BASE' is not in the checkout; check out with fetch-depth: 0"
               exit 1
             fi
             top=$(git rev-parse --show-toplevel)
+            # Through a file: the status of a process substitution is lost,
+            # and a failed diff must not pass as "nothing changed".
+            if ! git diff --name-only --no-renames -z "$INPUT_AFFECTED_BASE...HEAD" -- > "$log_dir/affected"; then
+              error tungsten "git could not compare affected-base '$INPUT_AFFECTED_BASE' with HEAD (see the log above); check out with fetch-depth: 0"
+              exit 1
+            fi
             while IFS= read -r -d '' file; do
               affected+=("$top/$file")
-            done < <(git diff --name-only --no-renames -z "$INPUT_AFFECTED_BASE...HEAD" --)
+            done < "$log_dir/affected"
           fi
           selection="workspace \`$INPUT_WORKSPACE\`"
           if [ -n "$INPUT_AFFECTED_FILES$INPUT_AFFECTED_BASE" ]; then
@@ -333,27 +372,40 @@ runs:
             echo "No file changed: no project is affected."
           elif ! "$TUNGSTEN" workspace "$INPUT_WORKSPACE" ${ws_args[@]+"${ws_args[@]}"} --json > "$ws_json"; then
             "$TUNGSTEN" workspace "$INPUT_WORKSPACE" ${ws_args[@]+"${ws_args[@]}"} || true
-            echo "::error title=tungsten workspace failed::project discovery or selection failed; see the log above"
+            error "tungsten workspace failed" "project discovery or selection failed; see the log above"
             exit 1
           else
+            # Directory names come from the checked-out tree. One with a line
+            # break could add outputs or summary rows, so control characters
+            # are refused.
+            if ! reason=$(python3 -I -c '
+        import json, sys, unicodedata
+        projects = json.load(open(sys.argv[1], encoding="utf-8"))["result"]["projects"]
+        for p in projects:
+            for name in (p["id"], p["manifest"]):
+                if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in name):
+                    sys.exit("project name " + json.dumps(name) + " contains a control character")
+        for p in projects:
+            sys.stdout.write(p["id"] + "\0" + p["manifest"] + "\0")
+        ' "$ws_json" 2>&1 > "$log_dir/projects"); then
+              printf '%s\n' "$reason"
+              error "tungsten workspace failed" "the discovered projects could not be used: ${reason##*$'\n'}"
+              exit 1
+            fi
             "$TUNGSTEN" workspace "$INPUT_WORKSPACE" ${ws_args[@]+"${ws_args[@]}"}
             while IFS= read -r -d '' id && IFS= read -r -d '' manifest; do
               names+=("$id")
               paths+=("$INPUT_WORKSPACE/$manifest")
-            done < <(python3 -I -c '
-        import json, sys
-        for p in json.load(open(sys.argv[1]))["result"]["projects"]:
-            sys.stdout.write(p["id"] + "\0" + p["manifest"] + "\0")
-        ' "$ws_json")
+            done < "$log_dir/projects"
           fi
         else
           while IFS= read -r project; do
             inside project "$project"
-            [ -e "$project" ] || { echo "::error title=tungsten::project '$project' does not exist"; exit 1; }
+            [ -e "$project" ] || { error tungsten "project '$project' does not exist"; exit 1; }
             names+=("$project")
             paths+=("$project")
           done < <(lines "$INPUT_PROJECTS")
-          [ "${#paths[@]}" -gt 0 ] || { echo "::error title=tungsten::input 'projects' is empty"; exit 1; }
+          [ "${#paths[@]}" -gt 0 ] || { error tungsten "input 'projects' is empty"; exit 1; }
         fi
         echo "projects=${#paths[@]}" >> "$GITHUB_OUTPUT"
 
@@ -365,16 +417,16 @@ runs:
         mkdir -p "$scenario_dir"
         if [ -n "$(lines "$INPUT_SCENARIOS")" ]; then
           if [ "$EVENT_NAME" = pull_request_target ]; then
-            echo "::error title=tungsten::scenarios run commands and are refused on pull_request_target"
+            error tungsten "scenarios run commands and are refused on pull_request_target"
             exit 1
           fi
           inside scenario-input "$INPUT_SCENARIO_INPUT"
-          [ -e "$INPUT_SCENARIO_INPUT" ] || { echo "::error title=tungsten::scenario-input '$INPUT_SCENARIO_INPUT' does not exist"; exit 1; }
+          [ -e "$INPUT_SCENARIO_INPUT" ] || { error tungsten "scenario-input '$INPUT_SCENARIO_INPUT' does not exist"; exit 1; }
           while IFS= read -r line; do
             read -r -a words <<< "$line"
             file=${words[0]}
             inside scenario "$file"
-            [ -f "$file" ] || { echo "::error title=tungsten::scenario '$file' does not exist"; exit 1; }
+            [ -f "$file" ] || { error tungsten "scenario '$file' does not exist"; exit 1; }
             argv=(scenario run "$INPUT_SCENARIO_INPUT" --scenario "$file")
             i=1
             while [ "$i" -lt "${#words[@]}" ] && [ "${words[$i]}" != "--" ]; do
@@ -382,16 +434,16 @@ runs:
               value=${words[$((i + 1))]:-}
               case "$option" in
                 --expect-exit | --timeout-ms | --max-calls) ;;
-                *) echo "::error title=tungsten::scenario '$file': unknown option '$option' (expected --expect-exit, --timeout-ms, --max-calls or --)"; exit 1 ;;
+                *) error tungsten "scenario '$file': unknown option '$option' (expected --expect-exit, --timeout-ms, --max-calls or --)"; exit 1 ;;
               esac
               case "$value" in
-                '' | *[!0-9]*) echo "::error title=tungsten::scenario '$file': $option needs a number"; exit 1 ;;
+                '' | *[!0-9]*) error tungsten "scenario '$file': $option needs a number"; exit 1 ;;
               esac
               argv+=("$option" "$value")
               i=$((i + 2))
             done
             if [ "$i" -ge "${#words[@]}" ] || [ $((i + 1)) -ge "${#words[@]}" ]; then
-              echo "::error title=tungsten::scenario '$file': give the command after --"
+              error tungsten "scenario '$file': give the command after --"
               exit 1
             fi
             argv+=("${words[@]:$i}")
@@ -439,9 +491,10 @@ runs:
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
+        delimiter="TUNGSTEN_FAILED_$(random)"
         {
-          echo "failed<<TUNGSTEN_FAILED_EOF"
+          echo "failed<<$delimiter"
           [ "${#failed[@]}" -gt 0 ] && printf '%s\n' "${failed[@]}"
-          echo "TUNGSTEN_FAILED_EOF"
+          echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
         [ "${#failed[@]}" -eq 0 ]

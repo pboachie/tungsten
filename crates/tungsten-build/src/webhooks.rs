@@ -5,9 +5,12 @@
 //! application. Only its event identity (the entry key and method) and its
 //! JSON request body are compiled: the body becomes a typed payload, and
 //! targets emit receiving helpers for it. Parameters, responses and agent
-//! metadata describe the receiver's side and are not compiled.
+//! metadata describe the receiver's side and are not compiled. A webhook has
+//! one of the fixed methods, so OpenAPI 3.2 `additionalOperations` entries are
+//! left out with a warning (TG0142).
 
 use serde_json::Value;
+use tungsten_core::Diagnostic;
 use tungsten_ir::{SourceRef, Webhook, WebhookPayload};
 use tungsten_openapi::RefTarget;
 
@@ -41,6 +44,18 @@ pub(crate) fn build(
         };
         if !entry.item.is_object() {
             continue;
+        }
+        for (token, target, _) in entry.additional() {
+            cx.report(
+                Diagnostic::warning(
+                    "TG0142",
+                    format!(
+                        "webhook `{key}` has the OpenAPI 3.2 `additionalOperations` method `{token}`, which webhooks do not support; the event is left out"
+                    ),
+                )
+                .with_help("describe the event under a fixed method field such as `post`"),
+                &target,
+            );
         }
         let ops: Vec<_> = METHODS
             .iter()

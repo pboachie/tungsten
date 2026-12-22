@@ -314,8 +314,8 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
     ),
     e(
         "TG0142",
-        "An OpenAPI 3.2 `additionalOperations` entry cannot be sent: `additionalOperations` is not a map, or its key is not an RFC 9110 method token, is a case variant of a method the Path Item has a fixed field for (`get` to `query`), or is `CONNECT` or `TRACK`. Other entries compile to operations sent with their method token as written.",
-        "Use the method token the server expects, or describe the call under the matching fixed field such as `post`.",
+        "An OpenAPI 3.2 `additionalOperations` entry cannot be sent: `additionalOperations` is not a map, or its key is not an RFC 9110 method token, is a case variant of a method the Path Item has a fixed field for (`get` to `query`), or is `CONNECT` or `TRACK`. Other entries compile to operations sent with their method token as written, except under `webhooks`: a webhook entry with a custom method is left out with a warning, because receivers support the fixed methods only.",
+        "Use the method token the server expects, or describe the call or the webhook event under the matching fixed field such as `post`.",
     ),
     e(
         "TG0143",

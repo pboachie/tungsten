@@ -103,7 +103,9 @@
 //!     when it is not a union), each as an optional `event:` line (the
 //!     variant's discriminator value), an `id:` line counting from 1 and a
 //!     `data:` line of JSON, then a `data:` line with the done sentinel, if
-//!     the operation declares one. A request with `Last-Event-ID: <k>`
+//!     the operation declares one. A stream of plain text
+//!     (`StreamSpec.text_data`) sends a string as it is instead, one `data:`
+//!     line per line of it. A request with `Last-Event-ID: <k>`
 //!     (a number) gets the events after the one with id `<k>` (the done
 //!     sentinel has no id and stays), so a client that resumes a dropped stream
 //!     receives the rest of it. Errors before the stream (auth,
@@ -167,6 +169,12 @@
 //! between the test and the mock).
 //!
 //! # Control endpoints
+//!
+//! They answer `403` (text/plain) to a request whose `Host` is not
+//! `localhost` or a loopback address (IPv4 or `[::1]`), or that has an
+//! `Origin` which is not, whatever the port: a web page of another site
+//! cannot read recorded calls or change the mock. A request without these
+//! headers is accepted.
 //!
 //! - `GET /__tungsten/calls`: `200` with a JSON array of the recorded calls
 //!   in arrival order (at most [`MockOptions::max_recorded_calls`], the

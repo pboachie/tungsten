@@ -464,10 +464,11 @@ fn list_overlay(
     if !value.is_empty() {
         let inner = value.strip_prefix('[')?.strip_suffix(']')?;
         let line = &item[at];
-        let line_text = &text[line.start..line.end];
-        let close = line.start + line_text.rfind(']')?;
+        // `content` has no comment, which may hold brackets of its own.
+        let content = line.start + line.indent;
+        let close = content + line.content.rfind(']')?;
         return if inner.trim().is_empty() {
-            let open = line.start + line_text.rfind('[')?;
+            let open = content + line.content.rfind('[')?;
             Some((open, close + 1, format!("[{name}]")))
         } else {
             Some((close, close, format!(", {name}")))

@@ -49,6 +49,16 @@ const MANIFEST_FILE: &str = "tungsten.yml";
 /// sits far below what the compile thread's stack holds (driver.rs).
 pub(crate) const MAX_BUILD_DEPTH: usize = 4096;
 
+/// Most fields that flattening `allOf` may copy in one project. Every level
+/// of an inheritance chain holds all the fields above it, so a long chain
+/// grows with the square of its length; past the limit it is a TG0105 error.
+pub(crate) const MAX_FLATTENED_FIELDS: usize = 500_000;
+
+/// Maximum bytes those copies may hold in names, documentation, defaults,
+/// patterns and inline values: one long description that thousands of
+/// schemas inherit is few fields and much memory.
+pub(crate) const MAX_FLATTENED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Converts schemas to IR types, memoizing named types by reference target
 /// so each `components/schemas` entry becomes exactly one `NamedType`.
 #[derive(Debug)]
@@ -63,6 +73,10 @@ pub struct TypeBuilder<'a> {
     doc_namespace: BTreeMap<DocId, String>,
     /// `allOf` members being flattened (guards against `allOf` cycles).
     expanding: BTreeSet<RefTarget>,
+    /// Fields copied from `allOf` members so far.
+    flattened_fields: usize,
+    /// Bytes those fields hold ([`MAX_FLATTENED_BYTES`]).
+    flattened_bytes: usize,
     /// Named-type builds in progress (nesting depth).
     depth: usize,
     /// Memoized [`TypeBuilder::admits_null`] answers.
@@ -202,6 +216,8 @@ impl<'a> TypeBuilder<'a> {
             inline: BTreeMap::new(),
             doc_namespace: BTreeMap::new(),
             expanding: BTreeSet::new(),
+            flattened_fields: 0,
+            flattened_bytes: 0,
             depth: 0,
             null_estimates: BTreeMap::new(),
             diagnostics: Diagnostics::new(),
@@ -656,13 +672,35 @@ impl<'a> TypeBuilder<'a> {
 
     /// Copy each alias target's final shape into the alias.
     fn resolve_aliases(&mut self) {
-        let mut copies = vec![];
+        // The type each alias ends at, `None` in or behind an alias cycle.
+        // Every chain is walked once, however many aliases share it.
+        let mut ends: BTreeMap<&TypeId, Option<&TypeId>> = BTreeMap::new();
         for (id, e) in &self.entries {
-            if e.alias.is_some() {
-                let shape = self.named_shape(id).cloned().unwrap_or(Shape::Any);
-                copies.push((id.clone(), shape));
-            }
+            let mut path = vec![];
+            let (mut id, mut e) = (id, e);
+            let end = loop {
+                if let Some(end) = ends.get(id) {
+                    break *end;
+                }
+                let Some(next) = &e.alias else {
+                    break Some(id);
+                };
+                ends.insert(id, None);
+                path.push(id);
+                match self.entries.get_key_value(next) {
+                    Some((key, entry)) => (id, e) = (key, entry),
+                    None => break None,
+                }
+            };
+            ends.extend(path.into_iter().map(|id| (id, end)));
         }
+        let copies: Vec<(TypeId, Shape)> = ends
+            .into_iter()
+            .map(|(id, end)| {
+                let shape = end.map_or(Shape::Any, |end| self.entries[end].ty.shape.clone());
+                (id.clone(), shape)
+            })
+            .collect();
         for (id, shape) in copies {
             if let Some(e) = self.entries.get_mut(&id) {
                 e.ty.shape = shape;

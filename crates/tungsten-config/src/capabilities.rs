@@ -927,7 +927,7 @@ pub const OPENAPI_32_SUPPORTED: &[SupportedInputFeature] = &[
     SupportedInputFeature {
         id: "additional_operations",
         member: "additionalOperations",
-        behavior: "each entry is an operation sent with its method token exactly as written; unsafe and not idempotent by default. Tokens that cannot be sent (not an RFC 9110 token, a fixed method, CONNECT or TRACK) are refused with TG0142",
+        behavior: "each entry is an operation sent with its method token exactly as written, except under `webhooks`, where the entry is left out with a TG0142 warning; unsafe and not idempotent by default. Tokens that cannot be sent (not an RFC 9110 token, a fixed method, CONNECT or TRACK) are refused with TG0142",
     },
     SupportedInputFeature {
         id: "reusable_media_types",
