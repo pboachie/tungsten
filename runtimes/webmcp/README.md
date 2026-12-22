@@ -63,7 +63,7 @@ For lower-level integration, `registerTungstenWebMcp` accepts a `ClientCore`, a 
 `registerRemoteWebMcp({ endpoint: "/webmcp" })` registers the tools that a dispatch endpoint
 of the page's own application exposes to the signed-in user. Each call is sent there and
 runs on the server. An example is the Python dispatch app generated with `webmcp: true` on
-the `mcp-python` target (see the `tungsten-mcp` README). The page needs no SDK and holds
+the `mcp-python` target (see the `tungsten-runtime-mcp` README). The page needs no SDK and holds
 no API credentials.
 
 - The endpoint must be on the page's own origin. Requests carry `X-Tungsten-WebMCP: 1`

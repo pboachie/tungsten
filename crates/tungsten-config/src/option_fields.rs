@@ -336,14 +336,13 @@ pub const MCP_PYTHON: DeclaredOptions = DeclaredOptions {
             "the SDK version required (`==`); default from the `python` target",
         ),
         s("sdk_path", "the SDK from a local path (a uv path source)"),
-        d(
+        s(
             "runtime",
-            "`tungsten-mcp` version specifier",
-            ">=0.2.0,<0.3.0",
+            "`tungsten-runtime-mcp` version specifier; required without `runtime_path`, because the runtime is not published",
         ),
         s(
             "runtime_path",
-            "`tungsten-mcp` from a local path (a uv path source)",
+            "`tungsten-runtime-mcp` from a local path (a uv path source); required without `runtime`",
         ),
         s(
             "sdk_runtime_path",

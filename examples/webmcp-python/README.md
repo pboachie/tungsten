@@ -57,6 +57,6 @@ by default, plus the delete that `app.py` allowlists. Each user has their own
 API client and confirmation tokens. Every request needs the
 `X-Tungsten-WebMCP: 1` header and a same-origin `Origin`, and no CORS headers
 are sent. This is experimental. It runs in Node with a stub WebMCP backend, and
-a real WebMCP browser has not been qualified. See the `tungsten-mcp` and
+a real WebMCP browser has not been qualified. See the `tungsten-runtime-mcp` and
 `@elysra/tungsten-webmcp` READMEs and
 [#155](https://github.com/pboachie/tungsten/issues/155).

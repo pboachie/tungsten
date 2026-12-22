@@ -1009,12 +1009,14 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
         "An option of the experimental `mcp-python` target is not valid (a `package` or `sdk` \
          that is not a distribution name, a `module` or `sdk_module` that is not a lowercase \
          module name, a `version` or `sdk_version` that is not a version, an empty path or \
-         specifier), so its default is used.",
-        "Fix the option under `targets.mcp-python` in tungsten.yml.",
+         specifier), so its default is used. It is an error to set neither `runtime_path` nor \
+         `runtime`: the runtime is not published to a package index yet, so there is no default.",
+        "Fix the option under `targets.mcp-python` in tungsten.yml. Point `runtime_path` at \
+         `runtimes/mcp-python` of the tungsten release you use.",
     ),
     e(
         "TG0729",
-        "The experimental `mcp-python` server (the `tungsten-mcp` Python runtime) runs macros \
+        "The experimental `mcp-python` server (the `tungsten-runtime-mcp` Python runtime) runs macros \
          through the generated Python SDK, and that SDK does not emit some macros of this API \
          (see the python target's TG0730). Their tools answer a misconfiguration envelope and \
          send nothing; nothing is weakened silently.",

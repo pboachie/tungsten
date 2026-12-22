@@ -182,7 +182,7 @@ class Session:
                     "UNEXPECTED_RESPONSE",
                     remediation=(
                         f"The MCP server failed while handling {clip(name)} ({error}). This is a bug in "
-                        "tungsten-mcp; report it. If the call may have been sent, check its effect before "
+                        "tungsten-runtime-mcp; report it. If the call may have been sent, check its effect before "
                         "repeating it."
                     ),
                 ),
