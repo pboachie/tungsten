@@ -31,7 +31,7 @@ use tungsten_runtime::{
 use crate::config::{self, Settings};
 use crate::ctx::{Ctx, Fail};
 use crate::exit;
-use crate::render::{json_doc, printable_line};
+use crate::render::{json_doc, printable, printable_line};
 use crate::session::{
     self, CodeScheme, DEFAULT_ACCOUNT, Entry, Index, LOCK_WAIT, LockFile, Partition, SessionStore,
     StoreKind,
@@ -64,7 +64,7 @@ pub(crate) fn auth_fail(ctx: &mut Ctx<'_>, operation: &str, remediation: &str) -
         request_id: None,
         trace: Trace { attempts: 0 },
     };
-    let line = format!("{}: {remediation}", ctx.err_style.red("error"));
+    let line = format!("{}: {}", ctx.err_style.red("error"), printable(remediation));
     ctx.err(&line);
     if ctx.json {
         let doc = serde_json::to_value(&d).unwrap_or(Value::Null);
@@ -163,7 +163,7 @@ pub(crate) fn attach(
     let index = match Index::load(&dir) {
         Ok(i) => i,
         Err(e) => {
-            ctx.err(&format!("warning: stored sessions are not used: {e}"));
+            ctx.err_text(&format!("warning: stored sessions are not used: {e}"));
             return Ok(None);
         }
     };
@@ -199,7 +199,7 @@ pub(crate) fn attach(
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) => {
-                ctx.err(&format!(
+                ctx.err_text(&format!(
                     "warning: the session of account `{account}` ({}) is not used: {e}",
                     scheme.name
                 ));
@@ -213,12 +213,12 @@ pub(crate) fn attach(
                     parts.insert("flow".into(), "authorizationCode".into());
                 }
             }
-            Ok(false) => ctx.err(&format!(
+            Ok(false) => ctx.err_text(&format!(
                 "warning: the {} store holds no tokens for account `{account}` ({}): it may be locked or the session was removed; run {relogin}",
                 entry.store.name(),
                 scheme.name
             )),
-            Err(e) => ctx.err(&format!(
+            Err(e) => ctx.err_text(&format!(
                 "warning: the session of account `{account}` ({}) cannot be read: {e}; run {relogin}",
                 scheme.name
             )),
@@ -444,7 +444,7 @@ async fn accept_callback(
                 Ok(Arrived::Refusal(error)) if !reported => {
                     reported = true;
                     let error: String = error.chars().take(100).collect();
-                    ctx.err(&format!(
+                    ctx.err_text(&format!(
                         "note: the browser returned the error `{}` without naming this sign-in; still waiting. Press Ctrl-C if you refused it.",
                         printable_line(&error)
                     ));
@@ -517,7 +517,7 @@ fn prepare(
         settings,
     );
     for w in warnings {
-        ctx.err(&w);
+        ctx.err_text(&w);
     }
     let client = client_id(&auth, &scheme.name).ok_or_else(|| {
         let slot = found
@@ -675,7 +675,7 @@ where
         wait = wait.min(d);
     }
     let bin = ctx.spec.bin.clone();
-    ctx.err(&format!(
+    ctx.err_text(&format!(
         "Sign in as account `{}` ({}) in the browser:\n\n  {}\n\nWaiting up to {} s for the browser to return to {redirect}; press Ctrl-C to cancel.",
         partition.account,
         scheme.name,
@@ -768,12 +768,12 @@ where
             let kept = match forget(ctx, &dir, others) {
                 Ok(done) => done.into_iter().find_map(|(e, r)| r.err().map(|r| (e, r))),
                 Err(e) => {
-                    ctx.err(&format!("warning: {e}"));
+                    ctx.err_text(&format!("warning: {e}"));
                     None
                 }
             };
             if let Some((old, e)) = kept {
-                ctx.err(&format!(
+                ctx.err_text(&format!(
                     "warning: the earlier session of account `{}` is still in the {} store: {e}; remove it with `{bin} auth logout`",
                     old.partition.account,
                     old.store.name()
@@ -795,7 +795,7 @@ where
         let out = json_doc(&doc, ctx.pretty);
         ctx.out(&out);
     } else {
-        ctx.out(&format!(
+        ctx.out_text(&format!(
             "Signed in as account `{}` ({}) for {}; tokens are kept in the {} store.",
             partition.account,
             scheme.name,
@@ -961,7 +961,7 @@ where
         let out = json_doc(&doc, ctx.pretty);
         ctx.out(&out);
     } else {
-        ctx.out(&format!(
+        ctx.out_text(&format!(
             "Profile `{}` now uses account `{account}` for {}.",
             settings.profile,
             switched.join(", ")
@@ -1135,7 +1135,7 @@ where
         ctx.out(&out);
     } else {
         for r in &removed {
-            ctx.out(&format!(
+            ctx.out_text(&format!(
                 "Logged out account `{}` ({}) for {}; its tokens were removed from the {} store.",
                 r["account"].as_str().unwrap_or(""),
                 r["scheme"].as_str().unwrap_or(""),
@@ -1144,7 +1144,7 @@ where
             ));
         }
         if swept > 0 {
-            ctx.out(&format!(
+            ctx.out_text(&format!(
                 "Removed {swept} stored session files that the index did not name."
             ));
         }
@@ -1163,7 +1163,7 @@ where
         return Ok(exit::AUTH_MISSING);
     }
     if !unswept.is_empty() {
-        ctx.err(&format!(
+        ctx.err_text(&format!(
             "session files that the index does not name could not be removed: {}; delete them",
             unswept.join("; ")
         ));

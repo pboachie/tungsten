@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -562,12 +563,16 @@ impl ClientCore {
         step: Option<&crate::prepare::MacroClaim>,
         tracking: (
             &mut String,
-            Option<&mut std::collections::HashSet<String>>,
+            Option<crate::pages::PageRequest<'_>>,
             Option<&mut (dyn crate::dispatch::BodySink + '_)>,
         ),
     ) -> Outcome {
-        let (request_url, page_urls, mut sink) = tracking;
-        let mut prepared = self
+        let (request_url, mut page, mut sink) = tracking;
+        // The page an earlier `next` was dropped on, when it may have been sent.
+        let dropped = page
+            .as_ref()
+            .map_or(0, |page| page.unsettled.load(Ordering::Relaxed));
+        let prepared = self
             .prepare(
                 op,
                 args,
@@ -576,9 +581,21 @@ impl ClientCore {
                 url_override,
                 step,
             )
-            .await?;
-        if let Some(page_urls) = page_urls
-            && !page_urls.insert(prepared.url.clone())
+            .await;
+        let mut prepared = match (prepared, args) {
+            (Err(_), Value::Object(args)) if dropped > 0 && crate::classify::is_mutation(op) => {
+                return Err(self.dropped_outcome(op, args, None, dropped));
+            }
+            (prepared, _) => prepared?,
+        };
+        if let Some(page) = &page {
+            prepared.unsettled = page.unsettled.clone();
+            self.resume_dropped(&prepared)?;
+        }
+        let page_urls = page.as_mut().and_then(|page| page.urls.as_deref_mut());
+        if page_urls
+            .as_ref()
+            .is_some_and(|urls| urls.contains(&prepared.url))
         {
             return Err(crate::types::Error::new(crate::envelope::Diag::new(op.id.clone(), crate::types::Category::UnexpectedResponse).remediation("Pagination detected a repeated effective page request URL after authentication. Fix the server's next-page Link before continuing; no repeated request was sent.").build()));
         }
@@ -612,6 +629,10 @@ impl ClientCore {
                 verification: Some(verification),
                 ..response
             };
+        }
+        // Only now: a page whose `next` was dropped is requested again.
+        if let Some(page_urls) = page_urls {
+            page_urls.insert(prepared.url.clone());
         }
         Ok(response)
     }

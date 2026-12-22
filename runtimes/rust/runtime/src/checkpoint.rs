@@ -419,6 +419,8 @@ impl ExportPages {
         Ok(())
     }
 
+    /// The next page with its checkpoint, the final error, or `None` at the
+    /// end. A dropped future is handled as by [`Pages::next`](crate::Pages::next).
     pub async fn next(&mut self) -> Option<Result<CheckpointPage<Value>>> {
         let span = self
             .telemetry

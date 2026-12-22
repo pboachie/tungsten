@@ -204,8 +204,8 @@ and successful SSE event/collection budgets.
 
 The default HTTP stack asks for `gzip` and `deflate` and supplies decoded bytes. An
 answer with more than one content coding, or with `br` or `zstd` when the request's
-own `Accept-Encoding` did not name it, is refused unread as `RESPONSE_TOO_LARGE`:
-such a body can expand far past the cap before it is counted. The cap limits accepted
+own `Accept-Encoding` did not name it, is refused unread as `RESPONSE_TOO_LARGE`,
+with a message that names the coding: such a body can expand far past the cap before it is counted. The cap limits accepted
 body bytes; parsers, copies and the decoder of a single coding can allocate more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 
@@ -238,7 +238,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retry_ratio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retry_reserve` (default 10), gains `retry_ratio`
 per call (up to `retry_reserve` + 100 × `retry_ratio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `max_active_total` and `max_streams_total` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `max_active` and `max_streams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one

@@ -9,7 +9,7 @@ use tungsten_runtime::{Category, Retryable};
 
 use crate::ctx::{Ctx, Fail};
 use crate::exit;
-use crate::render::json_doc;
+use crate::render::{json_doc, printable, printable_line};
 use crate::spec::{CliOp, CliRemediation};
 
 const CATEGORIES: [Category; 14] = [
@@ -373,14 +373,14 @@ fn human(ctx: &mut Ctx<'_>, x: &Explained, input: &str) {
     let mut title = match (x.kind, &cat) {
         ("envelope", Some(c)) => format!("{} {c}", style.red("error")),
         ("category", Some(c)) => style.bold(c),
-        _ => style.bold(input),
+        _ => style.bold(&printable_line(input)),
     };
     if x.kind == "envelope" {
         if let Some(code) = &x.code {
-            title.push_str(&format!(" · {code}"));
+            title.push_str(&format!(" · {}", printable_line(code)));
         }
         if let Some(op) = &x.operation {
-            title.push_str(&format!(" in {op}"));
+            title.push_str(&format!(" in {}", printable_line(op)));
         }
         if let Some(s) = x.http_status {
             title.push_str(&format!(" (HTTP {s})"));
@@ -392,6 +392,7 @@ fn human(ctx: &mut Ctx<'_>, x: &Explained, input: &str) {
     }
     ctx.out(&title);
     let row = |ctx: &mut Ctx<'_>, label: &str, text: &str| {
+        let text = printable(text);
         let mut lines = text.lines();
         ctx.out(&format!("  {label:<12}{}", lines.next().unwrap_or("")));
         for l in lines {
@@ -448,7 +449,7 @@ fn human(ctx: &mut Ctx<'_>, x: &Explained, input: &str) {
     }
     ctx.out("  flags");
     for f in &x.flags {
-        ctx.out(&format!("    {f}"));
+        ctx.out_text(&format!("    {f}"));
     }
 }
 

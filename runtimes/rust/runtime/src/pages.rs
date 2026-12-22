@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,6 +34,16 @@ pub(crate) struct PageState {
     pub last_next: Option<Value>,
     /// Why the last page ended the traversal while the server offered more.
     pub last_stop: Option<PageStop>,
+    /// The attempt of the page being read that may have reached the server
+    /// (0: none), kept for a `next` that is dropped while it waits.
+    pub unsettled: Arc<AtomicU32>,
+}
+
+/// What a traversal keeps about the page request being sent.
+pub(crate) struct PageRequest<'a> {
+    /// The URLs requested so far, when a repeated one ends the traversal.
+    pub urls: Option<&'a mut HashSet<String>>,
+    pub unsettled: &'a Arc<AtomicU32>,
 }
 
 /// Why a traversal stopped while the server still offered a page.
@@ -58,6 +69,7 @@ impl PageState {
             pending_error: None,
             last_next: None,
             last_stop: None,
+            unsettled: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -135,6 +147,10 @@ impl Pages {
         }
     }
 
+    /// The next page, the final error, or `None` at the end. When the returned
+    /// future is dropped before it completes, the next call requests the same
+    /// page again; a mutation without replay protection that may have been sent
+    /// is not repeated: the next call returns `OUTCOME_UNKNOWN` and ends.
     pub async fn next(&mut self) -> Option<Result<Page<Value>>> {
         let span = self
             .telemetry
@@ -243,20 +259,23 @@ impl ClientCore {
                 step,
                 (
                     &mut request_url,
-                    if matches!(
-                        &op.pagination,
-                        Some(PaginationDescriptor::LinkHeader { .. })
-                    ) {
-                        Some(&mut st.request_urls)
-                    } else {
-                        None
-                    },
+                    Some(PageRequest {
+                        urls: matches!(
+                            &op.pagination,
+                            Some(PaginationDescriptor::LinkHeader { .. })
+                        )
+                        .then_some(&mut st.request_urls),
+                        unsettled: &st.unsettled,
+                    }),
                     None,
                 ),
             )
             .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                st.unsettled.store(0, Ordering::Relaxed);
+                response
+            }
             Err(error) => {
                 st.done = true;
                 return Some(Err(error));

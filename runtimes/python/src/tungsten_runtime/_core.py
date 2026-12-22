@@ -2097,6 +2097,11 @@ class Engine:
                 max_response_bytes=_MAX_CLIENT_TOKEN_BYTES,
             )
         )
+        if isinstance(outcome, Answered) and outcome.refused_coding is not None:
+            raise TokenError(
+                f"The OAuth2 token endpoint for {name} answered with {outcome.refused_coding}, which this runtime "
+                "does not decode; check the token URL and any proxy in front of it."
+            )
         if isinstance(outcome, Answered) and outcome.body_failure == "oversized":
             raise TokenError(
                 f"The OAuth2 token endpoint for {name} returned a response larger than {_MAX_CLIENT_TOKEN_BYTES} bytes."
@@ -2383,9 +2388,10 @@ class Engine:
                     delay = ceiling / 2 + rnd * ceiling / 2
                 else:
                     delay = rnd * ceiling
-            # Callers sharing a quota share one retry budget.
+            # Callers sharing a quota share one retry budget. An answer that asked for the
+            # attempt it refuses does not settle what became of an earlier one.
             if self.scheduler is not None and not self.scheduler.allow_retry(self._scope_key(prepared.url)):
-                return done
+                return prepared.unknown or done
             for m in self._middleware():
                 yield from observe(_hook(m, "on_retry"), ctx, error)
             if mutation:
@@ -2737,6 +2743,11 @@ class Engine:
                 if mutation
                 else "The read is incomplete."
             )
+            cause = (
+                f"The response uses {outcome.refused_coding}, which this runtime does not decode; its body was not read."
+                if outcome.refused_coding is not None
+                else "Response exceeded maxResponseBytes and was abandoned."
+            )
             return Answer(
                 _fail(
                     diagnostic(
@@ -2747,7 +2758,7 @@ class Engine:
                         request_id=request_id,
                         retryable="never",
                         next_action=hint,
-                        remediation=f"Response exceeded maxResponseBytes and was abandoned. {after}",
+                        remediation=f"{cause} {after}",
                         attempts=attempts,
                     )
                 )

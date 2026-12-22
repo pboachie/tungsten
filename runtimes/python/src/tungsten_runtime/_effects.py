@@ -55,6 +55,9 @@ class Answered:
     body_failure: Literal["timeout", "broken", "oversized"] | None
     #: Decoded body bytes read, whether or not the body was complete.
     received: int = 0
+    #: With ``oversized``: the content coding the body was refused for, unread,
+    #: as text for a message (``content coding 'gzip, gzip'``).
+    refused_coding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
