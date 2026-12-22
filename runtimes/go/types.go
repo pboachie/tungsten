@@ -285,10 +285,17 @@ type BodyDescriptor struct {
 
 // PartDescriptor is the declared encoding of one multipart field:
 // ContentType is the media type each part of the field is sent with, unless
-// a file part carries its own.
+// a file part carries its own, and Headers are sent on each part.
 type PartDescriptor struct {
 	Name        string
 	ContentType string
+	Headers     []PartHeader
+}
+
+// PartHeader is a header with a fixed value on a multipart part.
+type PartHeader struct {
+	Name  string
+	Value string
 }
 
 // StatusMatch matches a response status.
@@ -769,9 +776,10 @@ type ClientOptions struct {
 	// Operations the client resolves by id: verification hooks, endpoint
 	// previews and macro steps.
 	Operations []*OperationDescriptor
-	// HTTPClient is used for every request; it must not follow redirects
-	// (the runtime follows same-origin redirects of reads itself). Default:
-	// a client without redirects, compression or a default timeout.
+	// HTTPClient is used for every request, as a copy whose CheckRedirect the
+	// runtime replaces: it follows same-origin redirects of reads itself. A
+	// Transport must not follow redirects of its own. Default: a client
+	// without redirects, compression or a default timeout.
 	HTTPClient *http.Client
 	// Now is the clock in epoch milliseconds.
 	Now func() int64

@@ -300,6 +300,14 @@ internal static class Transport
             var bytes = Util.Utf8.GetBytes(s);
             b.Write(bytes, 0, bytes.Length);
         }
+        void WriteHeaders(MultipartPart p)
+        {
+            foreach (var h in p.Headers)
+            {
+                Write($"{h.Key}: {h.Value}\r\n");
+            }
+            Write("\r\n");
+        }
         static string Escape(string s) => s.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal)
             .Replace("\r", "%0D", StringComparison.Ordinal).Replace("\n", "%0A", StringComparison.Ordinal);
         foreach (var p in parts)
@@ -309,16 +317,19 @@ internal static class Transport
             {
                 case PartKind.File:
                     Write($"Content-Disposition: form-data; name=\"{Escape(p.Name)}\"; filename=\"{Escape(p.Filename)}\"\r\n");
-                    Write($"Content-Type: {p.ContentType}\r\n\r\n");
+                    Write($"Content-Type: {p.ContentType}\r\n");
+                    WriteHeaders(p);
                     b.Write(p.Data, 0, p.Data.Length);
                     break;
                 case PartKind.Json:
                     Write($"Content-Disposition: form-data; name=\"{Escape(p.Name)}\"\r\n");
-                    Write($"Content-Type: {p.ContentType}\r\n\r\n");
+                    Write($"Content-Type: {p.ContentType}\r\n");
+                    WriteHeaders(p);
                     Write(p.Text);
                     break;
                 default:
-                    Write($"Content-Disposition: form-data; name=\"{Escape(p.Name)}\"\r\n\r\n");
+                    Write($"Content-Disposition: form-data; name=\"{Escape(p.Name)}\"\r\n");
+                    WriteHeaders(p);
                     Write(p.Text);
                     break;
             }

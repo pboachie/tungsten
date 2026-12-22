@@ -30,7 +30,7 @@ internal enum PartKind
     File,
 }
 
-internal sealed record MultipartPart(string Name, PartKind Kind, string Text, byte[] Data, string Filename, string ContentType);
+internal sealed record MultipartPart(string Name, PartKind Kind, string Text, byte[] Data, string Filename, string ContentType, IReadOnlyList<KeyValuePair<string, string>> Headers);
 
 /// <summary>What goes on the wire.</summary>
 internal sealed record Payload
@@ -427,8 +427,89 @@ internal static class Serialize
         return outList;
     }
 
+    /// <summary>The form fields that are sent, still structured, so that redaction reaches values inside objects and arrays.</summary>
+    private static JsonObject SentForm(JsonObject o)
+    {
+        var fields = new JsonObject();
+        foreach (var kv in o)
+        {
+            if (kv.Value is JsonArray list)
+            {
+                var kept = new JsonArray();
+                foreach (var x in list.Where(x => !Json.IsNull(x)))
+                {
+                    Json.Add(kept, x);
+                }
+                if (kept.Count > 0)
+                {
+                    fields[kv.Key] = kept;
+                }
+            }
+            else if (!Json.IsNull(kv.Value))
+            {
+                fields[kv.Key] = Json.Copy(kv.Value);
+            }
+        }
+        return fields;
+    }
+
+    /// <summary>Redacted form fields as shown: each value as text, a repeated key as an array of every value sent.</summary>
+    private static JsonNode? ShownForm(JsonNode? redacted) => ShownFields(redacted, x => JsonValue.Create(Util.Scalar(x)), true);
+
+    /// <summary>Redacted multipart fields as shown: objects as they are, other values as text.</summary>
+    private static JsonNode? ShownParts(JsonNode? redacted) =>
+        ShownFields(redacted, x => x is JsonObject ? Json.Copy(x) : JsonValue.Create(Util.Scalar(x)), false);
+
+    private static JsonNode? ShownFields(JsonNode? redacted, Func<JsonNode?, JsonNode?> show, bool unwrap)
+    {
+        if (redacted is not JsonObject o)
+        {
+            return redacted;
+        }
+        var shown = new JsonObject();
+        foreach (var kv in o)
+        {
+            if (kv.Value is JsonArray list && !(unwrap && list.Count == 1))
+            {
+                shown[kv.Key] = new JsonArray(list.Select(show).ToArray());
+            }
+            else
+            {
+                shown[kv.Key] = show(kv.Value is JsonArray only ? only[0] : kv.Value);
+            }
+        }
+        return shown;
+    }
+
     private static string BinaryDisplay(int n, string? media) =>
         string.IsNullOrEmpty(media) ? $"<{n} bytes>" : $"<{n} bytes of {media}>";
+
+    /// <summary>
+    /// The declared headers of one multipart field's parts. Content-Disposition and Content-Type are
+    /// the part's own and never come from here.
+    /// </summary>
+    private static List<KeyValuePair<string, string>> PartHeaders(BodyDescriptor? d, string field, string parameter, JsonNode? v)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        if (d is null || !d.PartHeaders.TryGetValue(field, out var declared))
+        {
+            return headers;
+        }
+        foreach (var h in declared)
+        {
+            if (h.Key.Equals("content-disposition", StringComparison.OrdinalIgnoreCase)
+                || h.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!ValidHeaderName(h.Key) || !ValidHeaderValue(h.Value))
+            {
+                throw new SerializationError(parameter, "multipart part headers with valid names and values", v);
+            }
+            headers.Add(h);
+        }
+        return headers;
+    }
 
     /// <summary>Encodes the value per the body descriptor.</summary>
     internal static EncodedBody Body(BodyDescriptor? d, JsonNode? v, bool has, Func<JsonNode?, JsonNode?> redact)
@@ -445,14 +526,9 @@ internal static class Serialize
             case "form":
                 {
                     var pairs = FormPairs(v, parameter);
-                    var raw = new JsonObject();
-                    foreach (var (k, val) in pairs)
-                    {
-                        raw[k] = val;
-                    }
                     var text = string.Join("&", pairs.Select(p => FormComponent(p.K) + "=" + FormComponent(p.V)));
                     var bytes = Util.Utf8.GetBytes(text);
-                    return new EncodedBody { Payload = new Payload { Bytes = bytes }, ContentType = media, Display = redact(raw), Hashed = bytes };
+                    return new EncodedBody { Payload = new Payload { Bytes = bytes }, ContentType = media, Display = ShownForm(redact(SentForm((JsonObject)v!))), Hashed = bytes };
                 }
             case "multipart":
                 {
@@ -474,6 +550,7 @@ internal static class Serialize
                         string? declared = d is not null && d.PartContentTypes.TryGetValue(kv.Key, out var dt) ? dt : null;
                         bool declaredJson = declared is not null
                             && Envelope.IsJsonMedia(declared.Split(';', 2)[0].Trim().ToLowerInvariant());
+                        var headers = PartHeaders(d, kv.Key, parameter, v);
                         foreach (var x in list)
                         {
                             if (Binary.TryFrom(x, out var bin))
@@ -485,22 +562,22 @@ internal static class Serialize
 
                                 var own = bin.ContentType ?? declared;
                                 shown.Add((JsonNode?)JsonValue.Create(BinaryDisplay(bin.Data.Length, own)));
-                                parts.Add(new MultipartPart(kv.Key, PartKind.File, "", bin.Data, bin.Filename ?? kv.Key, own ?? "application/octet-stream"));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.File, "", bin.Data, bin.Filename ?? kv.Key, own ?? "application/octet-stream", headers));
                             }
                             else if (x is JsonObject)
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, Json.Text(x), System.Array.Empty<byte>(), "", declaredJson ? declared! : "application/json"));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, Json.Text(x), System.Array.Empty<byte>(), "", declaredJson ? declared! : "application/json", headers));
                                 Json.Add(shown, x);
                             }
                             else if (declared is not null)
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, declaredJson ? Json.Text(x) : Util.Scalar(x), System.Array.Empty<byte>(), "", declared));
-                                shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Json, declaredJson ? Json.Text(x) : Util.Scalar(x), System.Array.Empty<byte>(), "", declared, headers));
+                                Json.Add(shown, x);
                             }
                             else
                             {
-                                parts.Add(new MultipartPart(kv.Key, PartKind.Text, Util.Scalar(x), System.Array.Empty<byte>(), "", ""));
-                                shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
+                                parts.Add(new MultipartPart(kv.Key, PartKind.Text, Util.Scalar(x), System.Array.Empty<byte>(), "", "", headers));
+                                Json.Add(shown, x);
                             }
                         }
                         if (isArray)
@@ -519,7 +596,7 @@ internal static class Serialize
                     return new EncodedBody
                     {
                         Payload = new Payload { Multipart = parts },
-                        Display = redact(display),
+                        Display = ShownParts(redact(display)),
                         Hashed = Util.Utf8.GetBytes(Json.Canonical(v)),
                     };
                 }

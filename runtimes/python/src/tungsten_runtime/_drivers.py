@@ -19,13 +19,15 @@ import asyncio
 import contextlib
 import errno
 import inspect
+import logging
 import socket
 import ssl
 import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal, TypeVar, cast
@@ -62,9 +64,12 @@ from ._effects import (
     StreamFailed,
     Streaming,
     TimedOut,
+    Track,
 )
+from ._envelope import with_fields
 from ._upload import UploadAttempt
 from .scheduler import RequestScheduler
+from .types import Diagnostic
 
 T = TypeVar("T")
 
@@ -84,6 +89,101 @@ def _oversized_length(response: httpx.Response, maximum: int | None) -> bool:
     return len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound)
 
 
+#: The codings the runtime asks for. httpx would also ask for Brotli and
+#: Zstandard when their packages are installed; one small chunk of those can
+#: inflate far beyond any response limit.
+_ACCEPT_ENCODING = {"accept-encoding": "gzip, deflate"}
+
+
+#: Characters of a refused content coding shown in a message.
+_SHOWN_CODING = 64
+
+
+def _refused_coding(response: httpx.Response) -> str | None:
+    """The content coding, as text for a message, when decoding the body could
+    allocate far more than any limit: httpx inflates a whole network chunk
+    through every listed coding before the runtime can count it, so stacked
+    codings, and Brotli or Zstandard nobody asked for, are refused unread."""
+    codings = [
+        c.lower()
+        for c in response.headers.get_list("content-encoding", split_commas=True)
+        if c.strip() and c.strip().lower() != "identity"
+    ]
+    if not codings:
+        return None
+    if len(codings) == 1:
+        asked = response.request.headers.get("accept-encoding", "").lower()
+        if codings[0] not in ("br", "zstd") or codings[0] in {
+            item.split(";", 1)[0].strip() for item in asked.split(",")
+        }:
+            return None
+    shown = ", ".join(c.strip() for c in codings)
+    if len(shown) > _SHOWN_CODING:
+        shown = f"{shown[:_SHOWN_CODING]}..."
+    # The header is the server's text: control and non-ASCII characters are escaped.
+    return f"the content coding {shown!a}"
+
+
+def _has_body(req: AttemptRequest, response: httpx.Response) -> bool:
+    """HEAD, 204 and 304 answers have no body on the wire."""
+    return req.method != "HEAD" and response.status_code not in (204, 304)
+
+
+def _refused_length(req: AttemptRequest, response: httpx.Response) -> bool:
+    """Whether an answer with a body is refused as oversized by its length. A
+    205 should not have one, so its length alone does not count, but a body it
+    does have is read."""
+    return (
+        _has_body(req, response)
+        and response.status_code != 205
+        and _oversized_length(response, req.max_response_bytes)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Logged:
+    """A request being sent, its URL and the redacted form of that URL."""
+
+    request: httpx.Request
+    url: httpx.URL
+    display: str
+
+    def shown(self, arg: object) -> object:
+        # A transport may replace the request's URL before httpx logs it.
+        ours = isinstance(arg, httpx.URL) and (arg is self.request.url or arg == self.url)
+        return self.display if ours else arg
+
+
+#: The request the current context is sending.
+_LOGGED: ContextVar[_Logged | None] = ContextVar("tungsten_logged", default=None)
+
+
+class _RequestLogFilter(logging.Filter):
+    """httpx logs the URL of every request at INFO, query-string credentials
+    included. In the records of requests this runtime sends the URL is replaced
+    by its redacted form; every other record passes unchanged, also one of a
+    request a custom transport makes meanwhile."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        logged = _LOGGED.get()
+        args = record.args
+        if logged is not None and isinstance(args, tuple):
+            record.args = tuple(logged.shown(a) for a in args)
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RequestLogFilter())
+
+
+@contextlib.contextmanager
+def _logged_as(request: httpx.Request, display: str | None) -> Generator[None, None, None]:
+    token = _LOGGED.set(None if display is None else _Logged(request, request.url, display))
+    try:
+        yield
+    finally:
+        _LOGGED.reset(token)
+
+
 def _no_cookies() -> CookieJar:
     """A jar that keeps nothing: ``Set-Cookie`` answers never reach later
     requests; cookies are only what the auth profile and the call say."""
@@ -95,6 +195,7 @@ def sync_http(transport: object) -> httpx.Client:
         transport=transport if isinstance(transport, httpx.BaseTransport) else None,
         follow_redirects=False,
         cookies=_no_cookies(),
+        headers=_ACCEPT_ENCODING,
         timeout=None,
     )
 
@@ -353,6 +454,7 @@ def async_http(transport: object) -> httpx.AsyncClient:
         transport=transport if isinstance(transport, httpx.AsyncBaseTransport) else None,
         follow_redirects=False,
         cookies=_no_cookies(),
+        headers=_ACCEPT_ENCODING,
         timeout=None,
     )
 
@@ -843,6 +945,8 @@ class SyncDriver:
             return result
         if isinstance(effect, Shared):
             return self._shared(effect)
+        if isinstance(effect, Track):
+            return None  # a synchronous call is not cancelled
         raise TypeError(f"unknown effect {type(effect).__name__}")
 
     def _attempt(self, req: AttemptRequest) -> AttemptOutcome:
@@ -857,28 +961,27 @@ class SyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            response = self.http.send(request, stream=True)
+            with _logged_as(request, req.display_url):
+                response = self.http.send(request, stream=True)
         except Exception as error:
             return _send_failure(error)
         if time.monotonic() >= deadline:
             response.close()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response):
+        coding = _refused_coding(response)
+        if _hands_over(req.stream, req.method, response) and coding is None:
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
             return Streaming(response.status_code, _headers(response), SyncStream(response, body_deadline))
         maximum = req.max_response_bytes
+        refused = coding if _has_body(req, response) else None
         try:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
+            size = 0
             try:
-                size = 0
-                if (
-                    req.method != "HEAD"
-                    and response.status_code not in (204, 205, 304)
-                    and _oversized_length(response, maximum)
-                ):
+                if refused is not None or _refused_length(req, response):
                     failure = "oversized"
                 else:
                     for chunk in response.iter_bytes():
@@ -897,7 +1000,12 @@ class SyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure
+                response.status_code,
+                _headers(response),
+                None if failure else b"".join(chunks),
+                failure,
+                size,
+                refused if failure == "oversized" else None,
             )
         finally:
             response.close()
@@ -918,13 +1026,15 @@ class AsyncDriver:
         self.http = http
         self._inflight: dict[str, asyncio.Future[str]] = {}
         #: Receives the envelope of a call cancelled while a request was in
-        #: flight (``ClientOptions.on_diagnostic``).
+        #: flight, or after it changed something
+        #: (``ClientOptions.on_diagnostic``).
         self.on_cancelled = on_cancelled
 
     async def run(self, flow: Flow[T]) -> T:
         """Run a flow that never emits to its result."""
         sent: object = None
         thrown: Exception | None = None
+        tracked: Track | None = None
         while True:
             effect = _advance(flow, sent, thrown)
             if isinstance(effect, _Finished):
@@ -932,14 +1042,19 @@ class AsyncDriver:
             if isinstance(effect, Emit):
                 flow.close()
                 raise RuntimeError("a flow emitted an item outside an iteration")
-            sent, thrown = await self._perform_cancellable(flow, effect)
+            if isinstance(effect, Track):
+                tracked, sent, thrown = effect, None, None
+                continue
+            sent, thrown = await self._perform_cancellable(flow, effect, tracked)
 
-    async def iterate(self, flow: Flow[None]) -> AsyncIterator[object]:
+    async def iterate(self, flow: Flow[None], opened: list[object] | None = None) -> AsyncIterator[object]:
         """The items a flow emits, in order. Event streams the flow opened
-        are closed when the iteration ends, however it ends."""
+        are closed when the iteration ends, however it ends; they are appended
+        to ``opened`` as they open."""
         sent: object = None
         thrown: Exception | None = None
-        opened: list[_AsyncStream] = []
+        tracked: Track | None = None
+        opened = [] if opened is None else opened
         try:
             while True:
                 effect = _advance(flow, sent, thrown)
@@ -949,34 +1064,51 @@ class AsyncDriver:
                     sent, thrown = None, None
                     yield effect.item
                     continue
-                sent, thrown = await self._perform_cancellable(flow, effect)
+                if isinstance(effect, Track):
+                    tracked, sent, thrown = effect, None, None
+                    continue
+                sent, thrown = await self._perform_cancellable(flow, effect, tracked)
                 if isinstance(sent, Streaming):
-                    opened.append(cast(_AsyncStream, sent.stream))
+                    opened.append(sent.stream)
         finally:
             flow.close()
             for stream in opened:
-                await stream.aclose()
+                await cast(_AsyncStream, stream).aclose()
 
-    async def _perform_cancellable(self, flow: Flow[Any], effect: Effect) -> tuple[object, Exception | None]:
+    async def _perform_cancellable(
+        self, flow: Flow[Any], effect: Effect, tracked: Track | None
+    ) -> tuple[object, Exception | None]:
         """Perform an effect; when the task is cancelled while a request is
         in flight (``asyncio.timeout``, ``wait_for``), the request may have
         reached the server: the flow is finished without I/O as if the
         connection was lost, its envelope (``OUTCOME_UNKNOWN`` for a
-        mutation) goes to ``on_cancelled``, and the cancellation propagates."""
+        mutation) goes to ``on_cancelled``, and the cancellation propagates.
+        Cancelled at any other point (a wait, a later read), what the call
+        already changed, or may have, is reported."""
         try:
             return await self._perform_safely(effect)
         except asyncio.CancelledError:
             effective = effect.effect if isinstance(effect, Bounded) else effect
             if isinstance(effective, Send):
-                self._report(_drain(flow, CANCELLED_SEND))
+                # Asked first: finishing the flow records its lost requests.
+                changed = tracked.report() if tracked is not None else None
+                drained = _drain(flow, CANCELLED_SEND)
+                unknown = drained is not None and cast(Diagnostic, drained)["category"] == "OUTCOME_UNKNOWN"
+                self._report(drained if unknown or changed is None else changed)
+            elif tracked is not None:
+                self._report(tracked.report())
             flow.close()
             raise
 
     def _report(self, error: object) -> None:
         if error is None or self.on_cancelled is None:
             return
+        diagnostic = cast(Diagnostic, error)
+        remediation = (
+            f"{diagnostic['remediation']} The call was cancelled: its caller got no result and no partial."
+        )
         try:
-            result = self.on_cancelled(error)
+            result = self.on_cancelled(with_fields(diagnostic, remediation=remediation))
         except Exception:
             return
         if inspect.isawaitable(result):
@@ -1098,30 +1230,31 @@ class AsyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            response = await _before_deadline(self.http.send(request, stream=True), deadline)
+            with _logged_as(request, req.display_url):
+                response = await _before_deadline(self.http.send(request, stream=True), deadline)
         except Exception as error:
             return _send_failure(error)
         if time.monotonic() >= deadline:
             await response.aclose()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response):
+        coding = _refused_coding(response)
+        if _hands_over(req.stream, req.method, response) and coding is None:
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
             return Streaming(response.status_code, _headers(response), _AsyncStream(response, body_deadline))
         maximum = req.max_response_bytes
+        refused = coding if _has_body(req, response) else None
         try:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
 
+            size = 0
+
             async def read_body() -> Literal["oversized"] | None:
-                if (
-                    req.method != "HEAD"
-                    and response.status_code not in (204, 205, 304)
-                    and _oversized_length(response, maximum)
-                ):
+                nonlocal size
+                if refused is not None or _refused_length(req, response):
                     return "oversized"
-                size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if maximum is not None and size > maximum:
@@ -1138,7 +1271,12 @@ class AsyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure
+                response.status_code,
+                _headers(response),
+                None if failure else b"".join(chunks),
+                failure,
+                size,
+                refused if failure == "oversized" else None,
             )
         finally:
             await response.aclose()

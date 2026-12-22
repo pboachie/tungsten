@@ -15,8 +15,9 @@ module Tungsten
     # otherwise a JSON object of the merged `fields` ([name, wire] pairs).
     # `parts` maps a multipart field's wire name to the media type its parts
     # are sent with (OpenAPI `encoding`); a file part's own media type wins.
-    BodyDescriptor = Data.define(:media_type, :encoding, :required, :fields, :arg, :parts) do
-      def initialize(parts: {}, **rest) = super(parts: parts, **rest)
+    # `part_headers` maps it to the fixed [name, value] headers of each part.
+    BodyDescriptor = Data.define(:media_type, :encoding, :required, :fields, :arg, :parts, :part_headers) do
+      def initialize(parts: {}, part_headers: {}, **rest) = super(parts: parts, part_headers: part_headers, **rest)
     end
 
     # A declared response: `status` an Integer, `"4XX"` or `"default"`.
@@ -95,12 +96,17 @@ module Tungsten
           @key_names[shape["arg"].to_s] = arg
         end
         parts = {}
+        part_headers = {}
         (b["parts"] || []).each do |part|
           type = part["content_type"]
           parts[part["name"].to_s] ||= type.to_s.dup.freeze if type
+          part_headers[part["name"].to_s] ||= (part["headers"] || []).map do |h|
+            [h["name"].to_s.dup.freeze, h["value"].to_s.dup.freeze].freeze
+          end.freeze
         end
         BodyDescriptor.new(media_type: b["media_type"].to_s, encoding: b["encoding"] || "json",
-                           required: b["required"] == true, fields: fields, arg: arg, parts: parts.freeze)
+                           required: b["required"] == true, fields: fields, arg: arg, parts: parts.freeze,
+                           part_headers: part_headers.freeze)
       end
 
       def pagination_of(p)

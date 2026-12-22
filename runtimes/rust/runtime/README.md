@@ -2,15 +2,15 @@
 
 ## Registry status
 
-`tungsten-runtime` is published on crates.io at 0.1.2 and 0.1.3:
-`cargo add tungsten-runtime@0.1.3`. Use the version matching your compiler and
+`tungsten-runtime` is published on crates.io with each release:
+`cargo add tungsten-runtime@0.2.0`. Use the version matching your compiler and
 generated SDK, or runtime source from the same revision. This library does not
 install the Tungsten compiler.
 
 ## Install from source
 
-Requires Rust 1.88 or newer. Use `v0.1.2` source for 0.1.2, or `v0.1.3`
-for 0.1.3. Configure a local dependency (adjust the path):
+Requires Rust 1.88 or newer. Use the source tag `vX.Y.Z` for
+release X.Y.Z. Configure a local dependency (adjust the path):
 
 ```toml
 [dependencies]
@@ -45,7 +45,7 @@ grant an exception. Anonymous HTTP requests remain supported.
 
 ## Browser OAuth authorization
 
-In unreleased 0.2.0, `OAuthFlow::authorization_url` begins a managed attempt and
+`OAuthFlow::authorization_url` begins a managed attempt and
 returns an `AuthorizationAttempt` with a URL, opaque handle and lifetime. Call it
 inside a Tokio runtime with time enabled so the expiry task can run; the
 presence of a current runtime handle alone does not prove that capability.
@@ -95,7 +95,12 @@ low-level utility; managed begin creates its own pair.
 Code/refresh token responses default to 64 KiB. A separately validated positive
 safe-integer `ClientOptions::max_oauth_token_response_bytes` overrides that cap.
 It bounds accepted response bytes, not decoder allocations, total invocation
-memory or client-credentials responses. Custom stores/transports own their
+memory or client-credentials responses, which have a fixed cap of 1,048,576
+decoded bytes; a larger one fails with `AUTH_FAILED`. A cached
+client-credentials token that the API answers with 401 is dropped, so the next
+call fetches a new one; the rejected request is not sent again. A refresh the
+token endpoint answers with 408, 425 or 429 fails the call but keeps the stored
+tokens; any other 4xx deletes them. Custom stores/transports own their
 settlement behavior; logical invalidation does not promise immediate physical
 zeroization or completion of externally owned work.
 
@@ -128,7 +133,7 @@ so treat Android as unqualified until the maintainer records evidence in
 security configuration: pass `ClientOptions::http_client` for private roots or
 pinning. The [JNI embedding example](../../../examples/android-jni/README.md)
 shows handle ownership, threading, deadlines, error envelopes, cancellation and
-cleanup, packaging per ABI and 16 KB page alignment. Unreleased 0.2.0 only.
+cleanup, packaging per ABI and 16 KB page alignment.
 
 Incoming webhooks: `webhooks::verify_webhook` accepts a body of at most 1 MiB by default
 (`max_body_bytes`) and a signature header of at most 8192 characters, rejects a signed
@@ -138,13 +143,15 @@ are ignored). A payload whose arrays and objects nest more than 100 levels deep
 (`webhooks::MAX_WEBHOOK_JSON_DEPTH`) is rejected as `payload_invalid`, as is one with a `\u` escape that is a lone
 surrogate or a number outside the double range. `max_body_bytes` must be at most 2^53 - 1, as in the other
 runtimes. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. Its key is the event's
+string `id`, or `<t>.<sha256(body) hex>` without one, whichever rotated secret
+matched.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
 through it.
 
-In unreleased 0.2.0, `ClientCore::export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
+`ClientCore::export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
 export: every page carries a sealed `checkpoint` token and a `complete` flag.
 Persist the token only after the page's items are committed to your sink, and
 pass it back as `CheckpointOptions::resume` after a restart to continue with the next page. A
@@ -173,7 +180,7 @@ runtime is not guaranteed to resume in another. `describe_checkpoint(token)` ret
 operation, style, state, page count and issue time without the cursor, for
 logs and support bundles.
 
-In unreleased 0.2.0, `deadline` (on `ClientOptions` or `CallOptions`) sets a total
+`deadline` (on `ClientOptions` or `CallOptions`) sets a total
 deadline for one logical call, separate from the per-attempt `timeout`. It is
 measured on a monotonic clock and covers authentication, idempotency-key
 reservation, every attempt (each one's `timeout` is cut to the time left),
@@ -182,7 +189,15 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 cannot restart it. No attempt starts after it expires: the call fails with
 `code` `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once. When a retry of a mutation is
+interrupted, never reaches the server, abandons its upload, or gets a retryable
+answer whose wait would pass the deadline, the earlier attempt's
+`OUTCOME_UNKNOWN` is returned. A mutation whose event stream was cut off reports
+`OUTCOME_UNKNOWN` too when its reconnect is never sent. When a `next()` of a
+stream or of pages is dropped while its request is being sent (a timeout or
+`select!` around it), the next one sends that request again with the same key; a
+mutation without replay protection is not repeated and reports
+`OUTCOME_UNKNOWN`. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout`). An OAuth token
 request runs as its own task: the call stops waiting for it at the deadline or
 when its future is dropped, but the request is not cancelled, so a shared
@@ -190,7 +205,7 @@ refresh still serves its other callers within its own `timeout`. A blocking
 idempotency-store worker is no longer waited for at the deadline but runs to
 completion. Default: no total deadline.
 
-In unreleased 0.2.0, schema `minLength` and `maxLength` count Unicode code points, as
+Schema `minLength` and `maxLength` count Unicode code points, as
 JSON Schema does: an emoji outside the Basic Multilingual Plane is one character, and a
 lone surrogate counts as one. A schema `pattern` that the `regex` crate cannot compile is not
 enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` diagnostic
@@ -198,7 +213,7 @@ enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` dia
 `ClientOptions::on_diagnostic`, once per call, path and pattern. Generated validators count `chars()` of the decoded string. Calling a validator directly, without
 a client, stays silent. The server still validates the pattern.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions::max_response_bytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -224,7 +239,7 @@ That host field is empty off Linux; it is diagnostic information, not a
 cross-host exclusion guarantee. Applications own file-store permissions and
 coordination across hosts.
 
-In unreleased 0.2.0, a client can bound its outbound requests with an opt-in
+A client can bound its outbound requests with an opt-in
 request scheduler (`ClientOptions::scheduler`, a cloneable `RequestScheduler`). Without one, every call is sent at
 once, as before. With one, each scope (the client's `tenant` plus the request
 origin, or the tenant alone with scope ``SchedulerScope::Scheduler``) allows at most `max_active`
@@ -249,7 +264,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retry_ratio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retry_reserve` (default 10), gains `retry_ratio`
 per call (up to `retry_reserve` + 100 × `retry_ratio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `max_active_total` and `max_streams_total` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `max_active` and `max_streams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one
@@ -265,7 +281,7 @@ secret and few distinct values; nothing is buffered, and an observer's
 exception or panic is ignored. Read `stats()` for current counts.
 See the [bulk-sync example](https://github.com/pboachie/tungsten/tree/main/examples/bulk-sync).
 
-In unreleased 0.2.0, a client can report local telemetry for `call()` and `call_typed()` to an
+A client can report local telemetry for `call()` and `call_typed()` to an
 opt-in observer (`ClientOptions::telemetry`, an `Arc<dyn TelemetryObserver>`; closures implement it). It is off by default and the runtime never sends
 telemetry anywhere. Each operation gets a `call_id`; events (`schema_version`
 1) mark `operation.start`/`operation.end`, `attempt.start`/`attempt.end` per
@@ -275,8 +291,8 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 (`retry_backoff`). Each end carries `duration_ms` and an `outcome`: `ok`,
 `error` (with the diagnostic `category`), `cancelled`, `deadline_exceeded`, or
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
-API name, operation id, enumerated values, HTTP status codes, attempt numbers
-and durations: never URLs, headers, bodies, argument values, credentials,
+API name, operation id, enumerated values, HTTP status codes, attempt numbers,
+body sizes and durations: never URLs, headers, bodies, argument values, credentials,
 confirmation tokens, tenant labels or error text. The observer is called
 synchronously and never awaited; one that panics never changes the call.
 `MemoryTelemetryCollector` keeps the newest events up to a capacity (default 1024, at most
@@ -284,7 +300,10 @@ synchronously and never awaited; one that panics never changes the call.
 operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
-`cancelled`. Only a `call` operation's end carries the final `http_status`.
+`cancelled`. Only a `call` operation's end carries the final `http_status`
+and `response_bytes`, the decoded body bytes read for that answer, also when
+its body was refused or cut off (`None` for streams, downloads and results
+without an answer).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller

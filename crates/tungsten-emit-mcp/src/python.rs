@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The experimental `mcp-python` target: a native Python MCP server package
 //! that serves the same manifest as the `mcp` target through the
-//! `tungsten-mcp` Python runtime (`runtimes/mcp-python`) on top of the
+//! `tungsten-runtime-mcp` Python runtime (`runtimes/mcp-python`) on top of the
 //! generated Python SDK, over stdio or Streamable HTTP, in discrete or
 //! progressive mode.
 //!
@@ -18,8 +18,8 @@
 //! | `sdk_module` | import name of the generated Python SDK | the `python` target's `module` |
 //! | `sdk_version` | the SDK version required (`==`) | the `python` target's `version`, else `0.1.0` |
 //! | `sdk_path` | the SDK from a local path (a uv path source) | |
-//! | `runtime` | `tungsten-mcp` version specifier | `>=0.1.3,<0.2.0` |
-//! | `runtime_path` | `tungsten-mcp` from a local path (a uv path source) | |
+//! | `runtime` | `tungsten-runtime-mcp` version specifier | required without `runtime_path` |
+//! | `runtime_path` | `tungsten-runtime-mcp` from a local path (a uv path source) | |
 //! | `sdk_runtime_path` | `tungsten-runtime` from a local path (a uv path source) | |
 //! | `webmcp` | also generate `<module>/webmcp.py`, an experimental ASGI dispatch app backing browser WebMCP tools | `false` |
 //!
@@ -30,14 +30,17 @@
 
 use serde_json::Value;
 use tungsten_core::{Diagnostic, Diagnostics};
-use tungsten_emit::{CommentStyle, Emitter, FileSet, TargetConfig, header};
+use tungsten_emit::{
+    CommentStyle, Emitter, FileSet, TargetConfig, header, json_string, one_line, xml_comment,
+};
 use tungsten_ir::Ir;
 
 use crate::env::{self, Credentials};
 use crate::manifest::{self, McpManifest, ToolKind};
 
-/// Default version specifier of the `tungsten-mcp` runtime.
-pub const DEFAULT_RUNTIME: &str = ">=0.1.4,<0.2.0";
+/// Version specifier of the `tungsten-runtime-mcp` runtime beside a
+/// `runtime_path`. The runtime is unpublished, so it is never used alone.
+pub const DEFAULT_RUNTIME: &str = ">=0.2.0,<0.3.0";
 
 /// Emits the experimental `mcp-python` target.
 #[derive(Debug, Clone, Copy, Default)]
@@ -200,6 +203,9 @@ impl PythonOptions {
         } else {
             api.snake()
         };
+        let runtime = read("runtime", &is_text, "a version specifier");
+        let runtime_path = read("runtime_path", &is_text, "a non-empty path");
+        let unsourced = runtime.is_none() && runtime_path.is_none();
         let opts = PythonOptions {
             package: read("package", &is_distribution, "a distribution name")
                 .unwrap_or_else(|| format!("{}-mcp", base.replace('_', "-"))),
@@ -211,12 +217,22 @@ impl PythonOptions {
                 .unwrap_or(py.module),
             sdk_version: read("sdk_version", &is_version, "a version").unwrap_or(py.version),
             sdk_path: read("sdk_path", &is_text, "a non-empty path"),
-            runtime: read("runtime", &is_text, "a version specifier")
-                .unwrap_or_else(|| DEFAULT_RUNTIME.into()),
-            runtime_path: read("runtime_path", &is_text, "a non-empty path"),
+            runtime: runtime.unwrap_or_else(|| DEFAULT_RUNTIME.into()),
+            runtime_path,
             sdk_runtime_path: read("sdk_runtime_path", &is_text, "a non-empty path"),
             webmcp,
         };
+        if unsourced {
+            diags.push(
+                Diagnostic::error(
+                    "TG0728",
+                    "target `mcp-python` needs `runtime_path`: its runtime is not published to a package index yet",
+                )
+                .with_help(
+                    "set `runtime_path` to a checkout of `runtimes/mcp-python` from this release, or `runtime` to a version specifier your own index serves",
+                ),
+            );
+        }
         (opts, diags)
     }
 }
@@ -232,7 +248,20 @@ fn head(ir: &Ir) -> String {
 
 /// A Python (and TOML basic) string literal: JSON escapes are valid in both.
 fn lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
+    json_string(s)
+}
+
+/// The API's title without a trailing "API", on one line.
+fn title(ir: &Ir) -> String {
+    tungsten_ir::title_stem(&crate::package::title(ir)).to_string()
+}
+
+/// [`title`] made safe inside a docstring (text always follows it, so a
+/// closing quote cannot join the delimiter).
+fn doc_title(ir: &Ir) -> String {
+    title(ir)
+        .replace('\\', "\\\\")
+        .replace("\"\"\"", "\\\"\\\"\\\"")
 }
 
 /// Every file of the server package: (path relative to the target
@@ -312,7 +341,7 @@ fn webmcp_py(ir: &Ir, opts: &PythonOptions) -> String {
          \x20       allowed_origins=allowed_origins,\n\
          \x20   )\n\
          \x20   return webmcp_app(customize(options), web)\n",
-        title = tungsten_ir::title_stem(&ir.api.title),
+        title = doc_title(ir),
         sdk = opts.sdk_module,
         module = lit(&opts.module),
         name = lit(&opts.package),
@@ -332,16 +361,16 @@ fn pyproject(ir: &Ir, opts: &PythonOptions) -> String {
         lit(&opts.version),
         lit(&format!(
             "Experimental MCP server for the {} API, generated by tungsten.",
-            tungsten_ir::title_stem(&ir.api.title)
+            title(ir)
         )),
-        lit(&format!("tungsten-mcp{}", opts.runtime)),
+        lit(&format!("tungsten-runtime-mcp{}", opts.runtime)),
         lit(&format!("{}=={}", opts.sdk, opts.sdk_version)),
         opts.package,
         lit(&format!("{}.server:main", opts.module)),
         lit(&opts.module),
     ));
     let sources: Vec<String> = [
-        ("tungsten-mcp", &opts.runtime_path),
+        ("tungsten-runtime-mcp", &opts.runtime_path),
         (opts.sdk.as_str(), &opts.sdk_path),
         ("tungsten-runtime", &opts.sdk_runtime_path),
     ]
@@ -367,7 +396,7 @@ fn init_py(ir: &Ir) -> String {
     let mut out = head(ir);
     out.push_str(&format!(
         "\n\"\"\"Experimental MCP server for the {} API (`python -m` this package, or its command).\"\"\"\n",
-        tungsten_ir::title_stem(&ir.api.title)
+        doc_title(ir)
     ));
     out
 }
@@ -426,7 +455,7 @@ fn server_py(ir: &Ir, opts: &PythonOptions) -> String {
     let client = tungsten_emit_py::async_client_class(ir);
     let mut out = head(ir);
     out.push_str(&format!(
-        "\n\"\"\"MCP server for the {title} API: serves manifest.json through tungsten-mcp on top of\n\
+        "\n\"\"\"MCP server for the {title} API: serves manifest.json through tungsten-runtime-mcp on top of\n\
          the generated Python SDK, over stdio or Streamable HTTP. Configuration comes from the\n\
          environment only\n\
          (README.md, .env.example).\"\"\"\n\
@@ -502,7 +531,7 @@ fn server_py(ir: &Ir, opts: &PythonOptions) -> String {
          \x20       mode=mode,\n\
          \x20   )\n\
          \x20   return run(customize(options), argv)\n",
-        title = tungsten_ir::title_stem(&ir.api.title),
+        title = doc_title(ir),
         sdk = opts.sdk_module,
         auth = auth_env(ir),
         base = lit(&env::base_url(ir)),
@@ -525,18 +554,21 @@ fn env_example(ir: &Ir) -> String {
     out.push_str(&format!(
         "\n#\n# Environment of the {} MCP server (Python). Your MCP client passes these to\n\
          # the server process; set only what your operations need and never commit secrets.\n",
-        tungsten_ir::title_stem(&ir.api.title)
+        title(ir)
     ));
     for (name, what) in variables(ir) {
-        out.push_str(&format!("\n# {}\n{name}=\n", what.replace('`', "")));
+        out.push_str(&format!(
+            "\n# {}\n{name}=\n",
+            one_line(&what.replace('`', ""))
+        ));
     }
     out
 }
 
 fn readme(ir: &Ir, opts: &PythonOptions, manifest: &McpManifest) -> String {
-    let title = tungsten_ir::title_stem(&ir.api.title);
+    let title = title(ir);
     let mut out = String::from("<!--\n");
-    for l in header(CommentStyle::Hash, ir).lines() {
+    for l in xml_comment(&header(CommentStyle::Hash, ir)).lines() {
         out.push_str(l.trim_start_matches('#').trim_start());
         out.push('\n');
     }
@@ -550,7 +582,7 @@ fn readme(ir: &Ir, opts: &PythonOptions, manifest: &McpManifest) -> String {
     out.push_str(&format!(
         "# {package}\n\n\
          **Experimental.** MCP server for the {title} API, generated by tungsten. It serves {tools} \
-         tools ({ops} operations, {macros} macros{preview}) over stdio or Streamable HTTP through the `tungsten-mcp` \
+         tools ({ops} operations, {macros} macros{preview}) over stdio or Streamable HTTP through the `tungsten-runtime-mcp` \
          Python runtime, calling the API with the generated Python SDK `{sdk}`. It needs neither \
          Node nor the TypeScript SDK. The `mcp` target remains the supported MCP server; see Limits.\n\n",
         package = opts.package,
@@ -580,7 +612,10 @@ fn readme(ir: &Ir, opts: &PythonOptions, manifest: &McpManifest) -> String {
     ));
     out.push_str("## Environment\n\n| Variable | Meaning |\n|---|---|\n");
     for (name, what) in variables(ir) {
-        out.push_str(&format!("| `{name}` | {} |\n", what.replace('|', "\\|")));
+        out.push_str(&format!(
+            "| `{name}` | {} |\n",
+            one_line(&what).replace('|', "\\|")
+        ));
     }
     out.push_str(
         "\n## Safety\n\n\
@@ -595,7 +630,7 @@ fn readme(ir: &Ir, opts: &PythonOptions, manifest: &McpManifest) -> String {
          ## Limits\n\n\
          - A streamed (server-sent event) call collects at most 1,000 events, 4 MiB of JSON and 60 seconds.\n\
          - No `run_script`, embedding search, resources or prompts.\n\
-         - See the `tungsten-mcp` runtime README for the full list.\n\n\
+         - See the `tungsten-runtime-mcp` runtime README for the full list.\n\n\
          `custom/__init__.py` is yours: tungsten creates it once and never overwrites it.\n",
     );
     if opts.webmcp {
@@ -608,7 +643,7 @@ fn readme(ir: &Ir, opts: &PythonOptions, manifest: &McpManifest) -> String {
              read-only operations are exposed unless `allowlist` names others; every call needs the \
              `X-Tungsten-WebMCP: 1` header, a same-origin `Origin` and an authenticated principal, and \
              each principal has its own API client and confirmation tokens. Credentials stay on the \
-             server. See the `tungsten-mcp` runtime README.\n",
+             server. See the `tungsten-runtime-mcp` runtime README.\n",
             module = opts.module,
         ));
     }

@@ -301,16 +301,22 @@ public final class Descriptors {
                 }
             }
             Map<String, String> partTypes = new LinkedHashMap<>();
+            Map<String, List<OperationDescriptor.PartHeader>> partHeaders = new LinkedHashMap<>();
             for (JsonObject part : objects(b.get("parts"))) {
                 String contentType = str(part.get("content_type"));
                 if (contentType != null) {
                     partTypes.putIfAbsent(str(part.get("name"), ""), contentType);
                 }
+                List<OperationDescriptor.PartHeader> headers = new ArrayList<>();
+                for (JsonObject h : objects(part.get("headers"))) {
+                    headers.add(new OperationDescriptor.PartHeader(str(h.get("name"), ""), str(h.get("value"), "")));
+                }
+                partHeaders.putIfAbsent(str(part.get("name"), ""), Collections.unmodifiableList(headers));
             }
             body = new OperationDescriptor.Body(
                     str(b.get("media_type"), "application/json"), str(b.get("encoding"), "json"),
                     bool(b.get("required")), Collections.unmodifiableList(fields), arg,
-                    Collections.unmodifiableMap(partTypes));
+                    Collections.unmodifiableMap(partTypes), Collections.unmodifiableMap(partHeaders));
         }
         List<OperationDescriptor.Response> responses = new ArrayList<>();
         for (JsonObject r : objects(o.get("responses"))) {

@@ -3,6 +3,8 @@
 //! primitives, enums, arrays, maps and records. Unions and `allOf` live in
 //! their own modules.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use tungsten_core::Diagnostic;
 use tungsten_ir::naming::Role;
@@ -590,12 +592,12 @@ impl<'a> TypeBuilder<'a> {
             );
             return Conv::shape(Shape::Never);
         }
-        let mut distinct: Vec<Value> = vec![];
-        for v in all.iter().filter(|v| !v.is_null()) {
-            if !distinct.contains(v) {
-                distinct.push(v.clone());
-            }
-        }
+        let mut seen = HashSet::new();
+        let distinct: Vec<Value> = all
+            .iter()
+            .filter(|v| !v.is_null() && seen.insert(*v))
+            .cloned()
+            .collect();
         if let [only] = distinct.as_slice() {
             return Conv::shape(Shape::Const {
                 value: only.clone(),

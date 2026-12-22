@@ -37,7 +37,7 @@ jobs:
         id: tungsten
         uses: pboachie/tungsten/actions/tungsten@94776ac689e6745654ff9c1f617048647b46db9b # main
         with:
-          version: "0.1.3"
+          version: "0.1.6"
           # One project per line, relative to the repository root.
           projects: |
             .

@@ -16,6 +16,7 @@
 //! on their first line only. Very long lines (minified JSON) are cut to a
 //! window around the span.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use tungsten_core::{Diagnostic, Label, Severity, SourceFile, SourceMap};
@@ -106,6 +107,49 @@ fn severity_style(severity: Severity) -> (&'static str, &'static str) {
     }
 }
 
+/// `text` with every control character shown as `\u001b` instead of sent to
+/// the terminal, keeping tabs and line breaks. The escape is also valid
+/// inside a JSON string, so printed JSON documents keep their meaning.
+///
+/// All human output passes through here once, before tungsten adds colour;
+/// `--json` output is escaped by its serializer and stays exact.
+pub fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text.contains(|c: char| c.is_control() && c != '\n' && c != '\t') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' if chars.peek() == Some(&'\n') => out.push(c),
+            c if c.is_control() => push_escape(&mut out, c),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// [`escape_controls`] for a value shown within one line of a listing: line
+/// breaks become spaces, so the value cannot forge further lines, and
+/// characters that reorder text are escaped too.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => push_escape(&mut out, c),
+            c if c.is_control() => push_escape(&mut out, c),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn push_escape(out: &mut String, c: char) {
+    let _ = write!(out, "\\u{:04x}", u32::from(c));
+}
+
 /// The line that stands for the diagnostics of one code left out of the
 /// human output.
 pub fn collapsed_line(code: &str, severity: Severity, more: usize, color: bool) -> String {
@@ -140,7 +184,7 @@ pub fn render_diagnostic(d: &Diagnostic, sources: &SourceMap, color: bool) -> St
     let mut out = format!(
         "{}{}\n",
         p.paint(sev_style, &format!("{sev} {}", d.code)),
-        p.paint(BOLD, &format!(": {}", d.message))
+        p.paint(BOLD, &format!(": {}", escape_controls(&d.message)))
     );
     let located: Vec<Option<Location<'_>>> = d.labels.iter().map(|l| locate(l, sources)).collect();
     let width = located
@@ -159,7 +203,9 @@ pub fn render_diagnostic(d: &Diagnostic, sources: &SourceMap, color: bool) -> St
                 let _ = writeln!(
                     out,
                     "{pad}{arrow} {}:{}:{}",
-                    loc.file.name, loc.line, loc.column
+                    one_line(&loc.file.name),
+                    loc.line,
+                    loc.column
                 );
                 let _ = writeln!(out, "{pad} {bar}");
                 let excerpt = Excerpt::new(loc);
@@ -173,7 +219,7 @@ pub fn render_diagnostic(d: &Diagnostic, sources: &SourceMap, color: bool) -> St
                 let mut underline = marker.to_string().repeat(excerpt.marker_len);
                 if let Some(msg) = &label.message {
                     underline.push(' ');
-                    underline.push_str(msg);
+                    underline.push_str(&escape_controls(msg));
                 }
                 push_trimmed(
                     &mut out,
@@ -186,14 +232,15 @@ pub fn render_diagnostic(d: &Diagnostic, sources: &SourceMap, color: bool) -> St
                 let _ = writeln!(out, "{pad} {bar}");
             }
             None => {
-                let _ = writeln!(out, "{pad}{arrow} {}", file_pointer(label));
+                let _ = writeln!(out, "{pad}{arrow} {}", one_line(&file_pointer(label)));
                 if let Some(msg) = &label.message {
-                    let _ = writeln!(out, "{pad} {} {msg}", p.paint(BLUE, "="));
+                    let _ = writeln!(out, "{pad} {} {}", p.paint(BLUE, "="), escape_controls(msg));
                 }
             }
         }
     }
     if let Some(help) = &d.help {
+        let help = escape_controls(help);
         let _ = writeln!(
             out,
             "{pad} {} {}: {help}",
@@ -255,6 +302,9 @@ impl Excerpt {
         for &c in &shown {
             if c == '\t' {
                 text.push_str(&" ".repeat(TAB_WIDTH));
+            } else if c.is_control() {
+                // One column, so the underline still lines up.
+                text.push(char::REPLACEMENT_CHARACTER);
             } else {
                 text.push(c);
             }
@@ -288,9 +338,10 @@ pub fn render_error(err: &CliError, color: bool) -> String {
     let mut out = format!(
         "{}{}\n",
         p.paint(RED, "error"),
-        p.paint(BOLD, &format!(": {}", err.message))
+        p.paint(BOLD, &format!(": {}", escape_controls(&err.message)))
     );
     if let Some(help) = &err.help {
+        let help = escape_controls(help);
         let _ = writeln!(
             out,
             "  {} {}: {help}",

@@ -699,7 +699,7 @@ fn mentions(line: &str, word: &str) -> bool {
 pub(crate) fn write_check_fn(w: &mut Writer, name: &str, ty: &str, stmts: &[String]) {
     w.blank();
     // `v` may be unused (a type no value satisfies).
-    let v = if stmts.iter().any(|s| mentions(s, "v")) {
+    let v = if stmts.is_empty() || stmts.iter().any(|s| mentions(s, "v")) {
         "v"
     } else {
         "_v"

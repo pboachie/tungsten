@@ -3,13 +3,15 @@
 //! injections, routing, programs, gates, auth, validation, idempotency and
 //! generated success responses.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::BodyExt;
-use hyper::Request;
 use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue};
+use hyper::http::uri::Authority;
+use hyper::{Request, Uri};
 use serde_json::{Map, Value};
 use tungsten_ir::{BodyEncoding, OperationStatus, Response, ResponseKind, StatusMatch, StreamSpec};
 
@@ -187,6 +189,36 @@ enum BodyError {
     Broken,
 }
 
+/// Why a control request is refused: it names another host than this
+/// machine (DNS rebinding) or comes from a page of another site.
+fn foreign_caller(headers: &[(String, String)]) -> Option<String> {
+    headers.iter().find_map(|(name, value)| {
+        let authority = match name.as_str() {
+            "host" => value.parse().ok(),
+            "origin" => value
+                .parse::<Uri>()
+                .ok()
+                .and_then(|origin| origin.authority().cloned()),
+            _ => return None,
+        };
+        let local = authority.as_ref().is_some_and(is_loopback);
+        (!local).then(|| format!("control endpoints refuse requests whose {name} is not loopback"))
+    })
+}
+
+/// Whether an authority is `localhost` or a loopback address, on any port.
+fn is_loopback(authority: &Authority) -> bool {
+    let host = authority.host();
+    let address = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 pub(crate) async fn handle(state: Arc<State>, req: Request<Incoming>) -> Outcome {
     let sequence = state.next_sequence();
     let method = req.method().as_str().to_string();
@@ -210,6 +242,9 @@ pub(crate) async fn handle(state: Arc<State>, req: Request<Incoming>) -> Outcome
 
     if path.starts_with(CONTROL_PREFIX) {
         let body = read_body(req.into_body(), declared_length, state.model.max_body_bytes).await;
+        if let Some(reason) = foreign_caller(&headers) {
+            return Outcome::Reply(Reply::text(403, &reason));
+        }
         return control(&state, &method, &path, body);
     }
 
@@ -721,7 +756,8 @@ fn accepts_event_stream(accept: &str) -> bool {
 /// The generated event stream of an operation: one event per variant of
 /// the event type (two values of it otherwise), each as `event:` (the
 /// discriminator value, when the type is tagged), `id:` (1-based) and a
-/// JSON `data:` line, then the `data:` line of the done sentinel if the
+/// JSON `data:` line (`data:` lines of plain text when the stream carries
+/// text), then the `data:` line of the done sentinel if the
 /// operation declares one.
 fn event_stream(model: &Model, entry: &OpEntry, code: u16, stream: &StreamSpec) -> Reply {
     let generator = Generator::new(model, Context::Response);
@@ -731,7 +767,12 @@ fn event_stream(model: &Model, entry: &OpEntry, code: u16, stream: &StreamSpec) 
         if let Some(tag) = tag {
             text.push_str(&format!("event: {tag}\n"));
         }
-        text.push_str(&format!("id: {}\ndata: {value}\n\n", i + 1));
+        text.push_str(&format!("id: {}\n", i + 1));
+        match value {
+            Value::String(data) if stream.text_data => push_data(&mut text, data),
+            _ => text.push_str(&format!("data: {value}\n")),
+        }
+        text.push('\n');
     }
     if let Some(done) = &stream.done {
         text.push_str(&format!("data: {done}\n\n"));
@@ -745,6 +786,14 @@ fn event_stream(model: &Model, entry: &OpEntry, code: u16, stream: &StreamSpec) 
         body: text.into_bytes(),
         cut_after: None,
         hold_ms: None,
+    }
+}
+
+/// `data` as it is, one `data:` line per line of it (at least one). A CR, an
+/// LF and a CRLF each end a line of an event stream.
+fn push_data(text: &mut String, data: &str) {
+    for line in data.replace("\r\n", "\n").split(['\r', '\n']) {
+        text.push_str(&format!("data: {line}\n"));
     }
 }
 

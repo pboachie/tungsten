@@ -9,7 +9,7 @@ import (
 
 // readme is the generated package's README.md.
 func (g *gen) readme(namespaces []*nsPlan) string {
-	title := orDefault(g.ir.API.Title, g.ir.API.Name.Wire)
+	title := orDefault(oneLine(g.ir.API.Title), g.ir.API.Name.Wire)
 	var b strings.Builder
 	line := func(format string, args ...any) {
 		fmt.Fprintf(&b, format, args...)
@@ -70,7 +70,7 @@ func (g *gen) readme(namespaces []*nsPlan) string {
 	if g.hasAuthorizationCode() {
 		line("## Managed OAuth authorization")
 		line("")
-		line("In matching 0.2.0 development source, `client.OAuth(scheme)` begins bounded")
+		line("`client.OAuth(scheme)` begins bounded")
 		line("one-use S256/state attempts. Keep the owning session/listener context alive")
 		line("through completion; pass the complete callback URL and the same binding.")
 		line("Qualify the provider's S256 and exact issuer response before enabling this flow.")
@@ -94,8 +94,6 @@ func (g *gen) readme(namespaces []*nsPlan) string {
 		line("stores must implement `tungsten.FencedTokenStore` atomically. `LowLevelAuthorizationURL`")
 		line("and `LowLevelExchangeCode` are separate application-owned escape hatches; they")
 		line("provide no managed callback, generation or conditional-store guarantees.")
-		line("The published runtime default stays pinned independently; select matching development")
-		line("source explicitly when using these unreleased APIs.")
 		line("")
 	}
 	line("## Operations")

@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import chain
 from typing import Generic, Literal, Protocol, TypeVar, cast
 from urllib.parse import quote
@@ -63,6 +64,12 @@ T = TypeVar("T", covariant=True)
 EXPIRY_SKEW_MS = 30_000
 
 _VERIFIER_BYTES = 32
+
+#: How often one acquisition reads the store again because another call's
+#: refresh committed first.
+_MAX_REREADS = 8
+
+_SESSION_CHANGED = "OAuth session changed; authorize again."
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +257,21 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value != "" else None
 
 
+@dataclass(slots=True)
+class _Acquisition:
+    """The login one acquisition began with, and what bounds its reads."""
+
+    generation: int
+    logins: int
+    refreshes: int
+    until: float
+    rereads: int = 0
+
+
+class _SupersededError(TokenError):
+    """The token a refresh was asked for was replaced before it began."""
+
+
 class OAuthSession:
     """Token handling of one client (an ``Engine`` owns one): the store, the
     code flow's requests and the single flight per scheme. Its methods that
@@ -274,6 +296,9 @@ class OAuthSession:
         self._attempts: dict[str, PendingAuthorization] = {}
         self._generations: dict[str, int] = {}
         self._token_epochs: dict[str, int] = {}
+        # Completed logins and refreshes; both also move the token epoch.
+        self._logins: dict[str, int] = {}
+        self._refreshes: dict[str, int] = {}
         self._refresh_owners: set[tuple[str, int, int]] = set()
         self._logging_out: dict[str, int] = {}
         self._attempt_lock = threading.RLock()
@@ -606,6 +631,7 @@ class OAuthSession:
                     if not self._current(pending):
                         return False
                     committed_epochs.append(self._mutated_token(scheme))
+                    self._logins[scheme] = self._logins.get(scheme, 0) + 1
                     return True
 
             accepted = yield from invoke(self._method("set_if_current"), scheme, stored, fence)
@@ -736,12 +762,10 @@ class OAuthSession:
     def refresh(self, scheme: str) -> Flow[OAuthResult[TokenInfo]]:
         """Refresh the stored token of ``scheme`` now (single flight)."""
         operation = f"oauth.{scheme}.refresh"
-        generation = self._generation(scheme)
+        acquisition = self._acquisition(scheme)
         try:
-            yield from self.token(scheme, True)
-            stored = yield from self._read(scheme)
-            if generation != self._generation(scheme):
-                raise TokenError("OAuth session changed; authorize again.")
+            yield from self.token(scheme, True, acquisition)
+            stored, _ = yield from self._read(scheme, acquisition)
         except TokenError as error:
             return self._failure(operation, str(error))
         except Exception:
@@ -752,33 +776,42 @@ class OAuthSession:
 
     # -------------------------------------------------------------- tokens
 
-    def token(self, scheme: str, force: bool = False) -> Flow[str]:
+    def token(self, scheme: str, force: bool = False, acquisition: _Acquisition | None = None) -> Flow[str]:
         """The access token to send: the stored one, refreshed first when it
         expires within ``EXPIRY_SKEW_MS`` (or ``force``). Raises ``TokenError``
         whose text is shown in the AUTH_FAILED envelope."""
-        generation, token_epoch = self._generation(scheme), self._token_epoch(scheme)
-        stored = yield from self._read(scheme)
-        if generation != self._generation(scheme) or token_epoch != self._token_epoch(scheme):
-            raise TokenError("OAuth session changed; authorize again.")
-        if stored is None:
-            raise TokenError(
-                f"No OAuth2 token is stored for {scheme}; begin with authorization_url(), then call "
-                "exchange_code() with its attempt handle, full callback URL and session binding, or put a token in ClientOptions.token_store."
-            )
-        fresh = stored.expires_at is None or stored.expires_at > self._now() + EXPIRY_SKEW_MS
-        if fresh and not force:
-            return stored.access_token
-        token = yield from shared(
-            f"oauth2:refresh:{generation}:{token_epoch}:{scheme}",
-            lambda: self._refresh_stored(scheme, force, generation, token_epoch),
-        )
-        return token
+        begun = acquisition or self._acquisition(scheme)
+        while True:
+            stored, token_epoch = yield from self._read(scheme, begun)
+            if stored is None:
+                raise TokenError(
+                    f"No OAuth2 token is stored for {scheme}; begin with authorization_url(), then call "
+                    "exchange_code() with its attempt handle, full callback URL and session binding, or put a token in ClientOptions.token_store."
+                )
+            # A refresh another call completed meanwhile serves this one too.
+            if begun.refreshes != self._refreshes.get(scheme, 0):
+                return stored.access_token
+            fresh = stored.expires_at is None or stored.expires_at > self._now() + EXPIRY_SKEW_MS
+            if fresh and not force:
+                return stored.access_token
+            try:
+                token = yield from shared(
+                    f"oauth2:refresh:{begun.generation}:{token_epoch}:{scheme}",
+                    partial(self._refresh_stored, scheme, force, begun.generation, token_epoch),
+                )
+            except _SupersededError:
+                pass
+            else:
+                if self._same_login(scheme, begun, token_epoch + 1):
+                    return token
+            self._reread(scheme, begun)
 
     def refresh_after_rejection(self, scheme: str, rejected: str) -> Flow[str | None]:
         """Force a refresh after a 401, when the stored token has a refresh
         token. Returns the new access token, or None when nothing changed."""
+        begun = self._acquisition(scheme)
         try:
-            stored = yield from self._read(scheme)
+            stored, _ = yield from self._read(scheme, begun)
         except TokenError:
             return None
         if stored is None:
@@ -789,7 +822,7 @@ class OAuthSession:
         if stored.refresh_token is None:
             return None
         try:
-            token = yield from self.token(scheme, True)
+            token = yield from self.token(scheme, True, begun)
         except Exception:
             return None
         return token
@@ -797,22 +830,51 @@ class OAuthSession:
     def _method(self, name: str) -> Callable[..., object]:
         return cast(Callable[..., object], getattr(self.store, name))
 
-    def _read(self, scheme: str) -> Flow[StoredToken | None]:
-        generation = self._generation(scheme)
-        token_epoch = self._token_epoch(scheme)
-        try:
-            if self._logging_out.get(scheme, 0):
-                raise TokenError("OAuth session changed; authorize again.")
-            stored = yield from invoke(self._method("get"), scheme)
-            if (
-                self._logging_out.get(scheme, 0)
-                or generation != self._generation(scheme)
-                or token_epoch != self._token_epoch(scheme)
-            ):
-                raise TokenError("OAuth session changed; authorize again.")
-        except Exception:
-            raise TokenError(f"The token store failed while reading the token for {scheme}.") from None
-        return stored if isinstance(stored, StoredToken) and stored.access_token != "" else None
+    def _acquisition(self, scheme: str) -> _Acquisition:
+        with self._attempt_lock:
+            return _Acquisition(
+                self._generation(scheme),
+                self._logins.get(scheme, 0),
+                self._refreshes.get(scheme, 0),
+                self._monotonic() + self._timeout_ms(),
+            )
+
+    def _same_login(self, scheme: str, begun: _Acquisition, token_epoch: int | None = None) -> bool:
+        """Whether only refreshes moved the session since ``begun``, and, with
+        ``token_epoch``, whether none did after that epoch."""
+        with self._attempt_lock:
+            return (
+                not self._logging_out.get(scheme, 0)
+                and self._generation(scheme) == begun.generation
+                and self._logins.get(scheme, 0) == begun.logins
+                and token_epoch in (None, self._token_epoch(scheme))
+            )
+
+    def _reread(self, scheme: str, begun: _Acquisition) -> None:
+        """Admit one more read after another refresh replaced the token: none
+        was handed out yet. A logout or a new login refuses."""
+        if (
+            not self._same_login(scheme, begun)
+            or begun.rereads >= _MAX_REREADS
+            or self._monotonic() >= begun.until
+        ):
+            raise TokenError(_SESSION_CHANGED)
+        begun.rereads += 1
+
+    def _read(self, scheme: str, begun: _Acquisition) -> Flow[tuple[StoredToken | None, int]]:
+        """The stored token and the epoch it belongs to."""
+        while True:
+            token_epoch = self._token_epoch(scheme)
+            if not self._same_login(scheme, begun):
+                raise TokenError(_SESSION_CHANGED)
+            try:
+                stored = yield from invoke(self._method("get"), scheme)
+            except Exception:
+                raise TokenError(f"The token store failed while reading the token for {scheme}.") from None
+            if self._same_login(scheme, begun, token_epoch):
+                found = stored if isinstance(stored, StoredToken) and stored.access_token != "" else None
+                return found, token_epoch
+            self._reread(scheme, begun)
 
     def _refresh_stored(self, scheme: str, force: bool, generation: int, token_epoch: int) -> Flow[str]:
         identity = (scheme, generation, token_epoch)
@@ -829,13 +891,12 @@ class OAuthSession:
     def _refresh_stored_owned(self, scheme: str, force: bool, generation: int, token_epoch: int) -> Flow[str]:
         if not self._fenced_store():
             raise TokenError("OAuth refresh requires an atomic fenced token store.")
-        stored = yield from self._read(scheme)
-        if (
-            generation != self._generation(scheme)
-            or self._logging_out.get(scheme, 0)
-            or token_epoch != self._token_epoch(scheme)
-        ):
-            raise TokenError("OAuth session changed; authorize again.")
+        begun = self._acquisition(scheme)
+        if begun.generation != generation:
+            raise _SupersededError(_SESSION_CHANGED)
+        stored, read_epoch = yield from self._read(scheme, begun)
+        if read_epoch != token_epoch:
+            raise _SupersededError(_SESSION_CHANGED)
         if stored is None:
             raise TokenError(f"No OAuth2 token is stored for {scheme}.")
         flow = self.flow_of(scheme)
@@ -877,16 +938,14 @@ class OAuthSession:
                 renewed,
                 self._refresh_fence(scheme, generation, token_epoch, stored),
             )
-            if (
-                accepted is not True
-                or generation != self._generation(scheme)
-                or self._token_epoch(scheme) != token_epoch + 1
-            ):
-                raise TokenError("OAuth session changed; authorize again.")
+            if accepted is not True:
+                raise TokenError(_SESSION_CHANGED)
         except Exception:
             raise TokenError(
                 f"The token store failed while saving the refreshed token for {scheme}."
             ) from None
+        with self._attempt_lock:
+            self._refreshes[scheme] = self._refreshes.get(scheme, 0) + 1
         return renewed.access_token
 
     def _refresh_fence(
@@ -949,7 +1008,8 @@ class OAuthSession:
                 f"The OAuth2 token endpoint for {scheme} answered HTTP {outcome.status}{named}; check the code "
                 "or refresh token, client credentials and redirect URI."
             )
-            error.rejected = 400 <= outcome.status < 500
+            # A timeout, a replay risk or a rate limit says nothing about the grant.
+            error.rejected = 400 <= outcome.status < 500 and outcome.status not in (408, 425, 429)
             raise error
         access = get_path(decoded.value, "access_token")
         if not isinstance(access, str) or access == "":

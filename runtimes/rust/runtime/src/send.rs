@@ -22,7 +22,7 @@ use crate::envelope::{Diag, scrub_diagnostic};
 use crate::expr::{describe_predicate, evaluate_expr, resolve_ref};
 use crate::helpers::{sent_arguments, with_arguments, with_wire_names};
 use crate::idempotency::has_replay_protection;
-use crate::prepare::{Prepared, Step, fail, with_auth_query};
+use crate::prepare::{Lost, Prepared, Step, fail, with_auth_query};
 use crate::scheduler::{Kind, Rejection};
 use crate::serialize::Payload;
 use crate::serialize::encode_component;
@@ -34,6 +34,9 @@ use crate::types::{
     Retryable, Safety, StatusMatch, ValidateResponses,
 };
 use crate::util::{envelope_value, get_path, get_path_str, looks_sensitive, redact_paths};
+
+/// Largest client-credentials token response read, in decoded bytes.
+const MAX_CLIENT_TOKEN_RESPONSE_BYTES: u64 = 1_048_576;
 
 /// Same-origin redirects followed for one read attempt.
 const MAX_REDIRECTS: usize = 5;
@@ -65,7 +68,81 @@ pub(crate) enum Handover {
     Bytes,
 }
 
+impl Prepared<'_> {
+    /// The failure to return instead of one that says nothing about an
+    /// earlier attempt, which may have taken effect. The call's telemetry
+    /// then describes the answer to that attempt.
+    fn lost_outcome(&self) -> Option<Error> {
+        let lost = crate::idempotency::lock(&self.lost);
+        let lost = lost.as_ref()?;
+        if let Some(span) = crate::telemetry::current() {
+            span.read(lost.read);
+        }
+        Some(lost.error.clone())
+    }
+}
+
 impl ClientCore {
+    /// Before a request is sent again whose earlier send was dropped by the
+    /// caller: when that send may have reached the server, a mutation without
+    /// replay protection is not repeated (the error), and one with it keeps
+    /// the unknown outcome in case the repeat is never sent.
+    pub(crate) fn resume_dropped(&self, prepared: &Prepared<'_>) -> Step<()> {
+        let attempts = prepared.unsettled.load(Ordering::Relaxed);
+        if attempts == 0 || !is_mutation(prepared.op) {
+            return Ok(());
+        }
+        let protected = has_replay_protection(prepared.op, prepared.key.as_deref());
+        let mut lost = crate::idempotency::lock(&prepared.lost);
+        let error = match lost.as_ref() {
+            Some(lost) => lost.error.clone(),
+            None => {
+                let key = prepared
+                    .key
+                    .as_deref()
+                    .map(|key| (key, prepared.key_header.as_str()));
+                let mut error = self.dropped_outcome(prepared.op, &prepared.args, key, attempts);
+                *error.diagnostic = scrub_diagnostic(*error.diagnostic, &prepared.secrets);
+                *lost = Some(Lost {
+                    error: error.clone(),
+                    read: None,
+                });
+                error
+            }
+        };
+        if protected { Ok(()) } else { Err(error) }
+    }
+
+    /// The outcome of a mutation whose `attempts`th attempt was dropped while
+    /// it was in flight; `key` is its idempotency key and that key's header.
+    pub(crate) fn dropped_outcome(
+        &self,
+        op: &OperationDescriptor,
+        args: &Map<String, Value>,
+        key: Option<(&str, &str)>,
+        attempts: u32,
+    ) -> Error {
+        let check = if has_replay_protection(op, key.map(|(key, _)| key)) {
+            None
+        } else {
+            self.outcome_check(op, args)
+        };
+        let ctx = CallContext {
+            api: &self.inner.api,
+            op,
+            key: key.map(|(key, _)| key),
+            key_header: key.map_or("", |(_, header)| header),
+            attempts,
+            check: check.as_ref(),
+            unreplayed: false,
+        };
+        fail(outcome_unknown(
+            &ctx,
+            "An earlier wait for the answer was dropped after the request was possibly sent.",
+            UnknownFields::default(),
+        ))
+    }
+
     pub(crate) fn check_send_deadline(
         &self,
         prepared: &Prepared<'_>,
@@ -73,6 +150,9 @@ impl ClientCore {
         check: Option<&OutcomeCheck>,
     ) -> Step<()> {
         if let Err(expired) = crate::verify::check_poll_deadline(&prepared.op.id) {
+            if let Some(lost) = prepared.lost_outcome() {
+                return Err(lost);
+            }
             if is_mutation(prepared.op) && prepared.may_have_sent.load(Ordering::Relaxed) {
                 let ctx = CallContext {
                     api: &self.inner.api,
@@ -228,7 +308,7 @@ impl ClientCore {
                             Some(crate::telemetry::queue_reason(Some(&rejected.diagnostic))),
                         );
                     }
-                    return Err(rejected);
+                    return Err(prepared.lost_outcome().unwrap_or(rejected));
                 }
             };
             self.check_send_deadline(prepared, attempts, check.as_ref())?;
@@ -253,6 +333,8 @@ impl ClientCore {
             };
             let mut uploading = upload.as_ref().map(crate::upload::UploadSource::attempt);
             let mut headers = real_headers.clone();
+            // Settled below by an answer; a send dropped before that is not.
+            let unsettled = prepared.unsettled.swap(attempts, Ordering::Relaxed);
             let mut outcome = attempt(
                 &self.inner.http,
                 &AttemptRequest {
@@ -357,9 +439,19 @@ impl ClientCore {
                 outcome,
                 AttemptOutcome::Response { .. } | AttemptOutcome::Streaming { .. }
             );
+            let read = match &outcome {
+                AttemptOutcome::Response { read, .. } => Some(*read),
+                _ => None,
+            };
+            if let Some(span) = &span {
+                span.read(read);
+            }
             let rejected = uploading
                 .as_ref()
                 .and_then(|sent| crate::upload::attempt_failure(&call_ctx, sent, mutation));
+            // The server cannot have processed a request it never got, or
+            // whose body was abandoned before its last byte.
+            let unprocessed = rejected.is_some() || matches!(outcome, AttemptOutcome::NotSent(_));
             let classified = match rejected {
                 Some(error) => Err(error),
                 None => self.classify_response(
@@ -419,9 +511,36 @@ impl ClientCore {
                 partial,
             } = error;
             let diagnostic = scrub_diagnostic(*diagnostic, &prepared.secrets);
-            let done = |d: Diagnostic, p: Option<Box<Value>>| Error {
-                diagnostic: Box::new(d),
-                partial: p,
+            if unprocessed || diagnostic.category != Category::OutcomeUnknown {
+                prepared.unsettled.store(unsettled, Ordering::Relaxed);
+            }
+            if diagnostic.http_status == Some(401) {
+                self.forget_client_token(prepared).await;
+            }
+            if mutation && diagnostic.category == Category::OutcomeUnknown {
+                let mut lost = crate::idempotency::lock(&prepared.lost);
+                if !unprocessed || lost.is_none() {
+                    *lost = Some(Lost {
+                        error: Error {
+                            diagnostic: Box::new(diagnostic.clone()),
+                            partial: partial.clone(),
+                        },
+                        read,
+                    });
+                }
+            }
+            // An attempt the server did not process leaves the outcome of an
+            // earlier one unknown; an answer is reported as it is.
+            let done = |d: Diagnostic, p: Option<Box<Value>>| {
+                let earlier = if unprocessed {
+                    prepared.lost_outcome()
+                } else {
+                    None
+                };
+                earlier.unwrap_or_else(|| Error {
+                    diagnostic: Box::new(d),
+                    partial: p,
+                })
             };
             if attempts > retries.max || !retryable_category(diagnostic.category) {
                 return Err(done(diagnostic, partial));
@@ -454,11 +573,15 @@ impl ClientCore {
                     }
                 }
             };
-            // Callers sharing a quota share one retry budget.
+            // Callers sharing a quota share one retry budget. An answer that
+            // asked for the attempt it refuses does not settle what became of
+            // an earlier one.
             if let Some(scheduler) = &self.inner.scheduler
                 && !scheduler.allow_retry(&self.scope_key(prepared))
             {
-                return Err(done(diagnostic, partial));
+                return Err(prepared
+                    .lost_outcome()
+                    .unwrap_or_else(|| done(diagnostic, partial)));
             }
             for m in &self.inner.middleware {
                 m.on_retry(&ctx, &diagnostic);
@@ -478,7 +601,11 @@ impl ClientCore {
                         None,
                     );
                 }
-                return Err(done(diagnostic, partial));
+                // This answer asked for another attempt, so it does not
+                // settle what became of an earlier one.
+                return Err(prepared
+                    .lost_outcome()
+                    .unwrap_or_else(|| done(diagnostic, partial)));
             }
             let backoff = Pending::new(
                 span.as_ref(),
@@ -632,6 +759,7 @@ impl ClientCore {
                 headers,
                 body,
                 body_failure,
+                ..
             } => (status, headers, body, body_failure),
             AttemptOutcome::Streaming {
                 status,
@@ -1109,6 +1237,19 @@ impl ClientCore {
         }
     }
 
+    /// Drop the cached client-credentials token `prepared` was sent with, so
+    /// that the next call fetches a new one. A newer token stays cached.
+    async fn forget_client_token(&self, prepared: &Prepared<'_>) {
+        if let Some(sent) = prepared
+            .headers
+            .get("Authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            let mut cache = self.inner.oauth_tokens.lock().await;
+            cache.retain(|_, cached| cached.token != sent);
+        }
+    }
+
     async fn fetch_client_token(
         &self,
         client: OAuthClient<'_>,
@@ -1164,10 +1305,19 @@ impl ClientCore {
                 download: false,
                 upload: None,
                 idle: None,
-                max_response_bytes: None,
+                max_response_bytes: Some(MAX_CLIENT_TOKEN_RESPONSE_BYTES),
             },
         )
         .await;
+        if let AttemptOutcome::Response {
+            body_failure: Some(BodyFailure::Oversized),
+            ..
+        } = outcome
+        {
+            return Err(format!(
+                "The OAuth2 token endpoint for {name} returned a response larger than {MAX_CLIENT_TOKEN_RESPONSE_BYTES} bytes."
+            ));
+        }
         let AttemptOutcome::Response {
             status,
             headers,
@@ -1213,7 +1363,7 @@ impl TokenSource for ClientCore {
         &'a self,
         scheme: &'a str,
     ) -> BoxFuture<'a, std::result::Result<String, String>> {
-        Box::pin(self.stored_token(scheme, false))
+        Box::pin(self.stored_token(scheme))
     }
 
     fn token<'a>(

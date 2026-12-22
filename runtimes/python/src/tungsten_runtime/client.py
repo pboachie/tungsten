@@ -263,7 +263,9 @@ class AsyncClientCore:
     ``wait_for``) while a request is in flight, the request may have reached
     the server: the cancellation propagates and the call's envelope
     (``OUTCOME_UNKNOWN`` for a mutation, with how to check it) goes to
-    ``ClientOptions.on_diagnostic``. A confirmation token it carried is spent."""
+    ``ClientOptions.on_diagnostic``. So does what a call cancelled at another
+    point (a retry wait, verification, a later macro step) already changed, or
+    may have. A confirmation token it carried is spent."""
 
     def __init__(self, api: ApiDescriptor, options: ClientOptions | None = None) -> None:
         self.api = api
@@ -272,8 +274,9 @@ class AsyncClientCore:
         self._driver = AsyncDriver(async_http(getattr(self.options, "transport", None)), self._cancelled)
 
     def _cancelled(self, error: object) -> object:
-        """A call was cancelled with a request in flight: its envelope goes to
-        ``on_diagnostic``, since the caller gets no result."""
+        """A call was cancelled with a request in flight or after it changed
+        something: its envelope goes to ``on_diagnostic``, since the caller
+        gets no result."""
         observer = self.options.on_diagnostic
         return observer(cast(Diagnostic, error)) if callable(observer) else None
 
@@ -341,16 +344,18 @@ class AsyncClientCore:
         """See ``ClientCore.stream``. The result is also an async iterator;
         ``cancel()`` abandons a read in progress in another task."""
         stop = threading.Event()
+        opened: list[object] = []
 
         async def items() -> AsyncIterator[StreamEvent[Any] | Err]:
             try:
-                async for item in self._driver.iterate(self._engine.stream(op, args, opts, stop.is_set)):
+                flow = self._engine.stream(op, args, opts, stop.is_set)
+                async for item in self._driver.iterate(flow, opened):
                     yield cast(StreamEvent[Any] | Err, item)
             except Exception as error:
                 yield self._engine.internal(safe_id(op), error, "streaming")
 
         return AsyncEventStream(
-            items(), stop, safe_id(op), field(field(op, "agent"), "safety") != "read_only"
+            items(), stop, safe_id(op), field(field(op, "agent"), "safety") != "read_only", opened
         )
 
     async def download(

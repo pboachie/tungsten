@@ -28,7 +28,7 @@ module Tungsten
 
       # A request ready to send, with its redacted rendering.
       Prepared = Struct.new(:op, :args, :http_method, :url, :display_url, :headers, :body, :key, :key_header, :auth_query,
-                            :hidden_query, :secrets, :oauth, :final_url, keyword_init: true)
+                            :hidden_query, :secrets, :oauth, :final_url, :lost, keyword_init: true)
 
       attr_reader :descriptors, :base_url, :timeout_ms, :max_event_bytes, :max_collect_bytes, :max_collect_ms,
                   :max_reconnects, :reconnect_max_ms, :idle_timeout_ms
@@ -285,7 +285,8 @@ module Tungsten
       end
 
       # Send a request whose stored OAuth2 token was rejected (401) once more
-      # with the refreshed token.
+      # with the refreshed token. A refresh that the call deadline stopped says
+      # nothing about an earlier attempt whose outcome is unknown.
       def resend_rejected(p, rejected, opts)
         scheme = p.oauth
         p.oauth = nil
@@ -293,7 +294,8 @@ module Tungsten
         return rejected unless current&.start_with?("Bearer ")
 
         token = until_deadline(opts) { refresh_after_rejection(scheme, current.delete_prefix("Bearer ")) }
-        return rejected if DEADLINE_EXPIRED.equal?(token) || !token
+        return p.lost || rejected if DEADLINE_EXPIRED.equal?(token)
+        return rejected unless token
 
         p.headers.set("Authorization", "Bearer #{token}", true)
         p.secrets << token
@@ -913,7 +915,7 @@ module Tungsten
         attempts = 0
         loop do
           attempts += 1
-          return deadline_expired(op, "before the request could be sent") if deadline_passed?(opts)
+          return p.lost || deadline_expired(op, "before the request could be sent") if deadline_passed?(opts)
 
           # Each attempt's timeout is cut to the time left before the call's deadline.
           left = deadline_left(opts)
@@ -949,6 +951,7 @@ module Tungsten
             end
           end
           p.final_url = target
+          drop_rejected_token(p.headers.get("Authorization")) if outcome.kind == :response && outcome.status == 401
           ctx = Classify::CallContext.new(api: @api, op: op, key: p.key, key_header: p.key_header, attempts: attempts, check: check)
           result =
             if by_deadline && (outcome.kind == :timeout || (outcome.kind == :response && outcome.body_failure == "timeout" && !mutation))
@@ -960,6 +963,11 @@ module Tungsten
 
           d = Util.scrub_diagnostic(result.error, p.secrets)
           done = Err.new(error: d, partial: result.partial)
+          # An attempt that was not sent, or a retry that never started, says
+          # nothing about an earlier attempt whose outcome is unknown.
+          p.lost = done if mutation && d.category == "OUTCOME_UNKNOWN"
+          interrupted = p.lost || done
+          done = interrupted if d.http_status.nil?
           return done if attempts > retries[:max] || !RETRYABLE_CATEGORIES.include?(d.category)
           return done if %w[never after_remediation].include?(d.retryable) || (mutation && !protected_)
 
@@ -979,7 +987,7 @@ module Tungsten
           end
           # A retry that could not start before the deadline is not waited for.
           left = deadline_left(opts)
-          return done if left && left <= delay
+          return interrupted if left && left <= delay
 
           hook(:on_retry, rctx, d)
           sleep([delay, 0].max / 1000.0)

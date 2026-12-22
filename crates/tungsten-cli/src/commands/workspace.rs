@@ -144,13 +144,19 @@ pub(crate) fn run(
 }
 
 /// Whether `project` depends on any of `files` (absolute): its manifest, a
-/// declared input, or a file its offline compilation read or looked for.
+/// declared input, its generation lock, anything in a target's output
+/// directory, or a file its offline compilation read or looked for. The lock
+/// and the output are what `lock --check` and `generate --check` protect.
 /// A project without a compilation identity (it has errors, or reads a
 /// remote document) is assumed to depend on everything.
 fn depends_on(project: &Project, files: &[PathBuf]) -> bool {
-    let declared = files
-        .iter()
-        .any(|f| *f == project.manifest_path || project.input_paths.contains(f));
+    let lock = project.dir.join(super::lock::LOCK_FILE);
+    let declared = files.iter().any(|f| {
+        *f == project.manifest_path
+            || *f == lock
+            || project.input_paths.contains(f)
+            || project.outputs.iter().any(|o| f.starts_with(&o.dir))
+    });
     if declared {
         return true;
     }

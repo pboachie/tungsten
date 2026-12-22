@@ -4,11 +4,11 @@
 //! declares webhooks.
 
 use tungsten_emit::webhooks::WebhookKeys;
-use tungsten_emit::{CommentStyle, Imports, Writer};
+use tungsten_emit::{CommentStyle, Imports, Writer, js_key};
 
 use crate::models::{Prec, TypeCx, Uses, write_imports};
 use crate::plan::Plan;
-use crate::ts::{doc_text, string_lit};
+use crate::ts::doc_text;
 
 pub(crate) fn webhooks_file(plan: &Plan<'_>, header: &str) -> String {
     let keys = WebhookKeys::new(plan.ir);
@@ -30,7 +30,7 @@ pub(crate) fn webhooks_file(plan: &Plan<'_>, header: &str) -> String {
             }
             None => "unknown".to_string(),
         };
-        body.line(format!("{}: {ty};", string_lit(e.key)));
+        body.line(format!("{}: {ty};", js_key(e.key)));
     }
     body.dedent();
     body.line("}");
@@ -49,7 +49,7 @@ pub(crate) fn webhooks_file(plan: &Plan<'_>, header: &str) -> String {
             Some(p) => cx.zod_ref(&p.ty),
             None => "z.unknown()".to_string(),
         };
-        body.line(format!("{}: {schema},", string_lit(e.key)));
+        body.line(format!("{}: {schema},", js_key(e.key)));
     }
     body.dedent();
     body.line("} satisfies { readonly [K in WebhookName]: z.ZodType };");

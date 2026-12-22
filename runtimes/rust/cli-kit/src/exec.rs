@@ -16,7 +16,8 @@ use crate::config::{self, Flags, Found, Settings};
 use crate::ctx::{Ctx, Fail};
 use crate::exit;
 use crate::render::{
-    error_human, human_array_item, human_value, json_doc, preview_human, preview_json,
+    error_human, human_array_item, human_value, json_doc, preview_human, preview_json, printable,
+    printable_json, printable_line,
 };
 use crate::session::write_private;
 use crate::spec::CliFlag;
@@ -73,7 +74,7 @@ fn usage_error(ctx: &mut Ctx<'_>, command: &[String], message: &str) -> u8 {
     let mut full = vec![bin.as_str()];
     full.extend(command.iter().map(String::as_str));
     let help = format!("{} --help", full.join(" "));
-    let mut line = format!("{}: {message}", ctx.err_style.red("error"));
+    let mut line = format!("{}: {}", ctx.err_style.red("error"), printable(message));
     if !message.contains("--help") {
         line.push_str(&format!("\n  try `{help}`"));
     }
@@ -93,7 +94,11 @@ fn usage_error(ctx: &mut Ctx<'_>, command: &[String], message: &str) -> u8 {
 }
 
 fn internal_error(ctx: &mut Ctx<'_>, message: &str) -> u8 {
-    let line = format!("{}: {message}", ctx.err_style.red("internal error"));
+    let line = format!(
+        "{}: {}",
+        ctx.err_style.red("internal error"),
+        printable(message)
+    );
     ctx.err(&line);
     exit::INTERNAL
 }
@@ -132,7 +137,7 @@ fn fail_partial(ctx: &mut Ctx<'_>, e: &Error) -> u8 {
     if let Some(p) = &e.partial {
         let line = format!(
             "partial result of the failed call (store any secret in it now): {}",
-            json_doc(p, false)
+            printable_json(&json_doc(p, false))
         );
         ctx.err(&line);
     }
@@ -423,7 +428,7 @@ async fn print_export<D: Dispatch>(
             complete = done;
             if let Err(e) = write_private(&export.path, format!("{token}\n").as_bytes()) {
                 out.ctx.out_part("\n");
-                out.ctx.err(&format!(
+                out.ctx.err_text(&format!(
                     "error: could not save the checkpoint to {}: {e}. The last page printed is not recorded; rerunning replays it.",
                     export.path.display()
                 ));
@@ -435,7 +440,7 @@ async fn print_export<D: Dispatch>(
     if !saved {
         return exit::INTERNAL;
     }
-    let path = export.path.display().to_string();
+    let path = printable_line(&export.path.display().to_string());
     let failed = out.failed.is_some();
     let read = out.pages;
     let code = close_array(
@@ -673,7 +678,7 @@ where
         &settings,
     );
     for w in warnings {
-        ctx.err(&w);
+        ctx.err_text(&w);
     }
     let mut sessions = None;
     let client = if auth.is_empty() {

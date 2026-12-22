@@ -112,7 +112,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 Incoming webhooks: `verifyWebhook` accepts a body of at most 1 MiB by default
 (`maxBodyBytes`) and a signature header of at most 8192 characters, rejects a signed
@@ -121,13 +121,15 @@ only the Stripe-compatible `t=,v1=` HMAC-SHA256 scheme (`v0` and other schemes
 are ignored). A payload whose arrays and objects nest more than 100 levels deep
 (`MAX_WEBHOOK_JSON_DEPTH`) is rejected as `payload_invalid`, as is one with a `\u` escape that is a lone
 surrogate or a number outside the double range. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. Its key is the event's
+string `id`, or `<t>.<sha256(body) hex>` without one, whichever rotated secret
+matched.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
 through it.
 
-In unreleased 0.2.0, `ClientCore.exportPages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
+`ClientCore.exportPages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
 export: every page carries a sealed `checkpoint` token and a `complete` flag.
 Persist the token only after the page's items are committed to your sink, and
 pass it back as `checkpoint.resume` after a restart to continue with the next page. A
@@ -156,7 +158,7 @@ runtime is not guaranteed to resume in another. `ClientCore.describeCheckpoint(t
 operation, style, state, page count and issue time without the cursor, for
 logs and support bundles.
 
-In unreleased 0.2.0, `deadlineMs` (on `ClientOptions` or `CallOptions`) sets a total
+`deadlineMs` (on `ClientOptions` or `CallOptions`) sets a total
 deadline for one logical call, separate from the per-attempt `timeoutMs`. It is
 measured on a monotonic clock and covers authentication, idempotency-key
 reservation, every attempt (each one's `timeoutMs` is cut to the time left),
@@ -165,14 +167,16 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 restart it. No attempt starts after it expires: the call fails with `code`
 `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once. When a retry of a mutation is
+interrupted or never reaches the server, the earlier attempt's `OUTCOME_UNKNOWN`
+is returned. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idleTimeoutMs`). A shared OAuth
 token refresh or idempotency-store write is not cancelled at the deadline, only
 no longer waited for, so other callers still get its result; it stays bounded by
 its own `timeoutMs`. A custom `fetch` that ignores its `AbortSignal` can keep
 running after the deadline. Default: no total deadline.
 
-In unreleased 0.2.0, a whole binary request body also takes an `UploadSource`:
+A whole binary request body also takes an `UploadSource`:
 `UploadSource.oneShot(stream, { length, sha256 })` (a `ReadableStream` or async
 iterable read at most once) or `UploadSource.recreatable(() => stream, ...)` (opened
 again for every attempt). A one-shot body that was read is never sent again: a
@@ -188,7 +192,7 @@ bind to the declared length and SHA-256, never to bytes read for them. Sources a
 refused inside JSON, form and multipart bodies. Ranged or resumable uploads are not
 supported.
 
-In unreleased 0.2.0, `download(op, args, { maxBytes, onProgress })` streams a 2xx
+`download(op, args, { maxBytes, onProgress })` streams a 2xx
 body instead of buffering it: read the returned `Download` with `read()`, `for
 await`, or `writeTo(sink)`, which awaits the sink before the next read. The body
 is bounded by `maxBytes` (default: no limit; a larger `Content-Length` fails
@@ -198,7 +202,9 @@ before any byte is read, `code` `RESPONSE_TOO_LARGE`), by
 applies only to error bodies of a download. A body shorter than its
 `Content-Length`, a lost connection, an abort or a sink that throws
 (`SINK_FAILED`) ends it with a failure; for a mutation the failure says the call
-took effect. The connection and its scheduler capacity are held until the body
+took effect. For a body with a `Content-Encoding`, `contentLength` and the progress
+total are null and the declared length is not checked, because it counts encoded
+bytes. The connection and its scheduler capacity are held until the body
 ends, fails or `close()` is called. A download is never retried once its answer
 arrived and never resumed. `saveDownload(download, path, { overwrite })` from `@elysra/tungsten-runtime/node`
 writes a download to a file the caller chose: an exclusively created
@@ -208,8 +214,8 @@ arrived; on failure the partial file is removed and `path` is untouched. An exis
 set; it is checked again before the rename, but a file created in between can be
 replaced on platforms whose rename replaces. The parent directory must exist.
 `Download.filename` is the `Content-Disposition`
-name reduced to a base name without directory parts or control characters; it
-never chooses a destination.
+name reduced to a base name without directory parts or control characters, with
+`:` replaced by `_`; it never chooses a destination.
 
 Stream `collect({ maxBytes, maxMs })` accepts optional byte and time budgets. An
 unset budget defaults to 4 MiB or 60 seconds. The byte count uses UTF-8
@@ -218,7 +224,7 @@ and returns a nonretryable error with only the admitted events as `partial`.
 Calling `collect()` with no arguments uses both defaults; pass larger finite budgets, or
 iterate / `reduce` / `on` for long or large streams.
 
-In unreleased 0.2.0, schema `minLength` and `maxLength` count Unicode code points, as
+Schema `minLength` and `maxLength` count Unicode code points, as
 JSON Schema does: an emoji outside the Basic Multilingual Plane is one character, and a
 lone surrogate counts as one. A schema `pattern` that the JavaScript engine (with or without the `u` flag) cannot compile is not
 enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` diagnostic
@@ -226,7 +232,7 @@ enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` dia
 `onDiagnostic`, once per call, path and pattern. For an untagged union, diagnostics come from the first variant that accepts the value, including patterns nested in it, even when a later variant would also accept it; rejected variants do not produce them. Generated Zod schemas count code points through `withLength` rather than Zod's UTF-16 `.min`/`.max`. Calling a validator directly, without
 a client, stays silent. The server still validates the pattern.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.maxResponseBytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -248,7 +254,7 @@ more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 A custom fetch must honor the Response contract: a null body means empty; nonempty bodies need a readable stream.
 
-In unreleased 0.2.0, a client can bound its outbound requests with an opt-in
+A client can bound its outbound requests with an opt-in
 request scheduler (`ClientOptions.scheduler`, a `RequestScheduler` or its options). Without one, every call is sent at
 once, as before. With one, each scope (the client's `tenant` plus the request
 origin, or the tenant alone with scope `"scheduler"`) allows at most `maxActive`
@@ -273,7 +279,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retryRatio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retryReserve` (default 10), gains `retryRatio`
 per call (up to `retryReserve` + 100 × `retryRatio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `maxActiveTotal` and `maxStreamsTotal` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `maxActive` and `maxStreams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one
@@ -289,7 +296,7 @@ secret and few distinct values; nothing is buffered, and an observer's
 exception or panic is ignored. Read `stats()` for current counts.
 See the [bulk-sync example](https://github.com/pboachie/tungsten/tree/main/examples/bulk-sync).
 
-In unreleased 0.2.0, a client can report local telemetry for `call()` to an
+A client can report local telemetry for `call()` to an
 opt-in observer (`ClientOptions.telemetry`, a function or an object with `onEvent`). It is off by default and the runtime never sends
 telemetry anywhere. Each operation gets a `call_id`; events (`schema_version`
 1) mark `operation.start`/`operation.end`, `attempt.start`/`attempt.end` per
@@ -299,8 +306,8 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 (`retry_backoff`). Each end carries `duration_ms` and an `outcome`: `ok`,
 `error` (with the diagnostic `category`), `cancelled`, `deadline_exceeded`, or
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
-API name, operation id, enumerated values, HTTP status codes, attempt numbers
-and durations: never URLs, headers, bodies, argument values, credentials,
+API name, operation id, enumerated values, HTTP status codes, attempt numbers,
+body sizes and durations: never URLs, headers, bodies, argument values, credentials,
 confirmation tokens, tenant labels or error text. The observer is called
 synchronously and never awaited; one that throws or rejects never changes the call.
 `MemoryTelemetryCollector` keeps the newest events up to a capacity (default 1024, at most
@@ -308,7 +315,10 @@ synchronously and never awaited; one that throws or rejects never changes the ca
 operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
-`cancelled`. Only a `call` operation's end carries the final `http_status`.
+`cancelled`. Only a `call` operation's end carries the final `http_status`
+and `response_bytes`, the decoded body bytes read for that answer, also when it
+was refused or cut off (null for streams, downloads and calls without a
+response).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller
@@ -381,13 +391,20 @@ token-store commit; an old refresh cannot replace a newer login, even when the
 provider reissues identical token strings. Ordinary external/low-level store
 writes bypass the managed epoch; use logout and a new managed session when
 replacing credentials outside these helpers. Refresh flights are keyed by epoch
-and limited to 32 owned jobs, retained until settlement.
+and limited to 32 owned jobs, retained until settlement. A call that another
+call's refresh overtakes reads the store again and uses the refreshed token; a
+logout or a new login refuses it.
 
 Code/refresh response bodies default to 65,536 bytes, independently of ordinary
 API call limits. `ClientOptions.maxOAuthTokenResponseBytes` accepts a positive
 safe integer for provider compatibility. The cap bounds decoded body bytes,
-not JSON decoder heap usage or a custom store's settlement time. Client-credentials
-response budgets are separate. Provider acceptance is application-specific.
+not JSON decoder heap usage or a custom store's settlement time.
+Client-credentials responses have a separate fixed cap of 1,048,576 decoded
+bytes. A larger one fails with `AUTH_FAILED`. A cached client-credentials token
+that the API answers with 401 is dropped, so the next call fetches a new one;
+the rejected request is not sent again. A refresh the token endpoint answers
+with 408, 425 or 429 fails the call but keeps the stored tokens; any other 4xx
+deletes them. Provider acceptance is application-specific.
 
 `lowLevelAuthorizationUrl` and `lowLevelExchangeCode` are explicit compatibility
 primitives for applications that independently implement PKCE, CSRF, callback

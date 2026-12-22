@@ -76,6 +76,9 @@ internal sealed class Prepared
 
     /// <summary>The URL that answered, after any followed redirect.</summary>
     public string? FinalUrl { get; set; }
+
+    /// <summary>The last failure of a mutation that left its outcome unknown, kept across a resend.</summary>
+    public TungstenError? Lost { get; set; }
 }
 
 /// <summary>Query manipulation on URL texts (URLSearchParams semantics).</summary>

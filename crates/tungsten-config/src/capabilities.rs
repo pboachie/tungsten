@@ -427,7 +427,12 @@ const MCP: &[ToolRequirement] = &[
 const DOTNET: &[ToolRequirement] = &[ToolRequirement::new("dotnet", Some([10, 0]))];
 
 /// Typed SDK features shared by every built-in SDK target.
-const SDK: &[&str] = &["typed_sdk", "pagination_helpers", "multipart_part_encoding"];
+const SDK: &[&str] = &[
+    "typed_sdk",
+    "pagination_helpers",
+    "multipart_part_encoding",
+    "multipart_part_headers",
+];
 
 macro_rules! targets {
     ($({
@@ -508,7 +513,7 @@ targets! {
             "group", "artifact", "package", "version", "runtime", "runtime_path",
             "java_runtime_path", "coroutines", "coroutines_runtime_path", "out",
         ],
-        environments: [Jvm], features: &["typed_sdk", "pagination_helpers", "coroutines", "multipart_part_encoding"],
+        environments: [Jvm], features: &["typed_sdk", "pagination_helpers", "coroutines", "multipart_part_encoding", "multipart_part_headers"],
     },
     {
         id: "mcp", aliases: &[], source: BuiltInEmitter, family: Some("typescript"), policy: true,
@@ -922,7 +927,7 @@ pub const OPENAPI_32_SUPPORTED: &[SupportedInputFeature] = &[
     SupportedInputFeature {
         id: "additional_operations",
         member: "additionalOperations",
-        behavior: "each entry is an operation sent with its method token exactly as written; unsafe and not idempotent by default. Tokens that cannot be sent (not an RFC 9110 token, a fixed method, CONNECT or TRACK) are refused with TG0142",
+        behavior: "each entry is an operation sent with its method token exactly as written, except under `webhooks`, where the entry is left out with a TG0142 warning; unsafe and not idempotent by default. Tokens that cannot be sent (not an RFC 9110 token, a fixed method, CONNECT or TRACK) are refused with TG0142",
     },
     SupportedInputFeature {
         id: "reusable_media_types",

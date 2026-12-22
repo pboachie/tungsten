@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -270,6 +271,11 @@ impl ClientCore {
         }
     }
 
+    // The public entry points box their work: these futures are tens of
+    // kilobytes, and a debug build copies one into the caller's stack frame
+    // for every inline `.await`, which overflowed a 2 MiB worker or test
+    // thread after about a dozen calls in one function.
+
     /// Validate, authenticate, apply idempotency and confirmation rules,
     /// send with retries, classify the response. `args` is the arguments
     /// object (a JSON object keyed by argument name).
@@ -280,7 +286,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.call_with(op, &args, opts, None, None),
+                Box::pin(self.call_with(op, &args, opts, None, None)),
             ),
         )
         .await
@@ -351,7 +357,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.call_with_tracked(
+                Box::pin(self.call_with_tracked(
                     op,
                     &args,
                     opts,
@@ -362,7 +368,7 @@ impl ClientCore {
                         None,
                         (!verifies).then_some(&mut sink as &mut dyn crate::dispatch::BodySink),
                     ),
-                ),
+                )),
             ),
         )
         .await;
@@ -398,7 +404,11 @@ impl ClientCore {
         self.traced(
             op,
             crate::TelemetryEntry::Preview,
-            crate::verify::with_call_deadline(self, opts, self.preview_inner(op, &args, opts)),
+            crate::verify::with_call_deadline(
+                self,
+                opts,
+                Box::pin(self.preview_inner(op, &args, opts)),
+            ),
         )
         .await
     }
@@ -449,7 +459,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.poll_with(op, &args, &spec, opts, None),
+                Box::pin(self.poll_with(op, &args, &spec, opts, None)),
             ),
         )
         .await
@@ -470,7 +480,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.run_macro_inner(macro_, &input, opts),
+                Box::pin(self.run_macro_inner(macro_, &input, opts)),
             ),
         )
         .await
@@ -514,7 +524,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.preview_macro_inner(macro_, &input, opts),
+                Box::pin(self.preview_macro_inner(macro_, &input, opts)),
             ),
         )
         .await
@@ -553,12 +563,16 @@ impl ClientCore {
         step: Option<&crate::prepare::MacroClaim>,
         tracking: (
             &mut String,
-            Option<&mut std::collections::HashSet<String>>,
+            Option<crate::pages::PageRequest<'_>>,
             Option<&mut (dyn crate::dispatch::BodySink + '_)>,
         ),
     ) -> Outcome {
-        let (request_url, page_urls, mut sink) = tracking;
-        let mut prepared = self
+        let (request_url, mut page, mut sink) = tracking;
+        // The page an earlier `next` was dropped on, when it may have been sent.
+        let dropped = page
+            .as_ref()
+            .map_or(0, |page| page.unsettled.load(Ordering::Relaxed));
+        let prepared = self
             .prepare(
                 op,
                 args,
@@ -567,9 +581,21 @@ impl ClientCore {
                 url_override,
                 step,
             )
-            .await?;
-        if let Some(page_urls) = page_urls
-            && !page_urls.insert(prepared.url.clone())
+            .await;
+        let mut prepared = match (prepared, args) {
+            (Err(_), Value::Object(args)) if dropped > 0 && crate::classify::is_mutation(op) => {
+                return Err(self.dropped_outcome(op, args, None, dropped));
+            }
+            (prepared, _) => prepared?,
+        };
+        if let Some(page) = &page {
+            prepared.unsettled = page.unsettled.clone();
+            self.resume_dropped(&prepared)?;
+        }
+        let page_urls = page.as_mut().and_then(|page| page.urls.as_deref_mut());
+        if page_urls
+            .as_ref()
+            .is_some_and(|urls| urls.contains(&prepared.url))
         {
             return Err(crate::types::Error::new(crate::envelope::Diag::new(op.id.clone(), crate::types::Category::UnexpectedResponse).remediation("Pagination detected a repeated effective page request URL after authentication. Fix the server's next-page Link before continuing; no repeated request was sent.").build()));
         }
@@ -603,6 +629,10 @@ impl ClientCore {
                 verification: Some(verification),
                 ..response
             };
+        }
+        // Only now: a page whose `next` was dropped is requested again.
+        if let Some(page_urls) = page_urls {
+            page_urls.insert(prepared.url.clone());
         }
         Ok(response)
     }

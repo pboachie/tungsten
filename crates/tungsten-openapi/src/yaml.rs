@@ -9,7 +9,10 @@
 //!   or one that aliases a huge scalar many times, fails fast with TG0105
 //!   instead of exhausting memory; expanded nodes take the span of the
 //!   alias that produced them.
-//!   Merge keys (`<<`) are applied with explicit keys taking
+//! - Only anchors the document aliases keep a copy of their collection, and
+//!   copies nested in other copies have a budget of their own (TG0105), so
+//!   nested anchors cannot multiply the document by its depth.
+//! - Merge keys (`<<`) are applied with explicit keys taking
 //!   precedence.
 //! - Mapping keys must be scalars; duplicate keys and multi-document streams
 //!   are errors (TG0102).
@@ -18,7 +21,7 @@
 //! - A leading UTF-8 byte order mark is skipped (as JSON does), and spans
 //!   still count it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Number, Value};
 use tungsten_core::{SourceId, Span};
@@ -36,6 +39,13 @@ pub(crate) const MAX_ALIAS_NODES: usize = 1_000_000;
 /// to one document: twice the default input size limit.
 pub(crate) const MAX_ALIAS_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum number of nodes kept in copies of anchored collections that lie
+/// inside another aliased collection.
+pub(crate) const MAX_ANCHOR_NODES: usize = 1_000_000;
+
+/// Maximum bytes of text (strings, keys, numbers) kept in those copies.
+pub(crate) const MAX_ANCHOR_BYTES: usize = 64 * 1024 * 1024;
+
 const CORE_TAG: &str = "tag:yaml.org,2002:";
 
 pub(crate) fn parse_yaml(
@@ -48,6 +58,7 @@ pub(crate) fn parse_yaml(
     offsets.char_shift = usize::from(body.len() != text.len());
     YamlBuilder {
         text,
+        body,
         source,
         max_depth,
         offsets,
@@ -55,8 +66,12 @@ pub(crate) fn parse_yaml(
         pointer: String::new(),
         stack: vec![],
         anchors: HashMap::new(),
+        aliased: None,
+        anchor_nodes: 0,
+        anchor_bytes: 0,
         alias_nodes: 0,
         alias_bytes: 0,
+        line: None,
     }
     .run(&mut Parser::new_from_str(body))
 }
@@ -138,6 +153,49 @@ fn measure(value: &Value) -> (usize, usize, usize) {
     (nodes, bytes, depth)
 }
 
+/// The anchors that `body` aliases. Stops at the first syntax error, which
+/// the build reports when it gets there.
+fn aliased_anchors(body: &str) -> HashSet<usize> {
+    let mut parser = Parser::new_from_str(body);
+    let mut ids = HashSet::new();
+    while let Ok((event, _)) = parser.next_token() {
+        match event {
+            Event::Alias(id) => {
+                ids.insert(id);
+            }
+            Event::StreamEnd => break,
+            _ => {}
+        }
+    }
+    ids
+}
+
+/// The spans of a merge value by member: the path of the source mapping
+/// (empty, or `/<i>` in a sequence of mappings) and the escaped key give the
+/// paths below that member with their spans.
+type MemberSpans<'s> = HashMap<(&'s str, &'s str), Vec<(&'s str, Span)>>;
+
+fn member_spans(spans: &[(String, Span)], in_sequence: bool) -> MemberSpans<'_> {
+    // The first token of a path (with its slash), and the rest.
+    let split = |path: &'_ str| -> usize {
+        path.get(1..)
+            .and_then(|rest| rest.find('/'))
+            .map_or(path.len(), |i| i + 1)
+    };
+    let mut members = MemberSpans::new();
+    for (path, span) in spans {
+        let (source, member) = path.split_at(if in_sequence { split(path) } else { 0 });
+        let (key, rest) = member.split_at(split(member));
+        if let Some(key) = key.strip_prefix('/') {
+            members
+                .entry((source, key))
+                .or_default()
+                .push((rest, *span));
+        }
+    }
+    members
+}
+
 enum Frame {
     Mapping {
         map: Map<String, Value>,
@@ -169,10 +227,18 @@ impl Frame {
             }
         }
     }
+
+    fn anchor(&self) -> usize {
+        match self {
+            Frame::Mapping { anchor, .. } | Frame::Sequence { anchor, .. } => *anchor,
+        }
+    }
 }
 
 struct YamlBuilder<'a> {
     text: &'a str,
+    /// `text` without its byte order mark, as given to the parser.
+    body: &'a str,
     source: SourceId,
     max_depth: usize,
     offsets: Offsets<'a>,
@@ -180,8 +246,16 @@ struct YamlBuilder<'a> {
     pointer: String,
     stack: Vec<Frame>,
     anchors: HashMap<usize, Anchor>,
+    /// Anchors with an alias, read from the document at its first anchored
+    /// collection.
+    aliased: Option<HashSet<usize>>,
+    anchor_nodes: usize,
+    anchor_bytes: usize,
     alias_nodes: usize,
     alias_bytes: usize,
+    /// The last line end searched for: no line feed lies between the two
+    /// offsets, and the second is a line feed or the end of the text.
+    line: Option<(usize, usize)>,
 }
 
 impl YamlBuilder<'_> {
@@ -214,7 +288,7 @@ impl YamlBuilder<'_> {
                     let v = resolve_scalar(value, style, tag.as_ref());
                     self.spans
                         .insert(self.pointer.clone(), Span::new(self.source, at, end));
-                    self.remember(anchor, &v);
+                    self.remember_scalar(anchor, &v);
                     (v, end)
                 }
                 Event::Alias(id) => {
@@ -333,10 +407,12 @@ impl YamlBuilder<'_> {
         at: usize,
     ) -> usize {
         let rest = &self.text[at..];
-        let line_end = rest.find('\n').map_or(self.text.len(), |i| at + i);
         match style {
             TScalarStyle::Plain if rest.starts_with(value) => at + value.len(),
-            TScalarStyle::Plain => trim_end(self.text, at, line_end),
+            TScalarStyle::Plain => {
+                let line_end = self.line_end(at);
+                trim_end(self.text, at, line_end)
+            }
             TScalarStyle::SingleQuoted => {
                 let bytes = rest.as_bytes();
                 let mut i = 1;
@@ -375,11 +451,70 @@ impl YamlBuilder<'_> {
         }
     }
 
-    fn remember(&mut self, anchor: usize, value: &Value) {
-        if anchor == 0 {
-            return;
+    /// Offset of the first line feed at or after `at`, or of the end of the
+    /// text. Scalars of one line share the search.
+    fn line_end(&mut self, at: usize) -> usize {
+        if let Some((from, end)) = self.line
+            && (from..=end).contains(&at)
+        {
+            return end;
         }
-        let (nodes, bytes, depth) = measure(value);
+        let end = self.text[at..]
+            .find('\n')
+            .map_or(self.text.len(), |i| at + i);
+        self.line = Some((at, end));
+        end
+    }
+
+    fn remember_scalar(&mut self, anchor: usize, value: &Value) {
+        if anchor != 0 {
+            self.keep(anchor, value, measure(value));
+        }
+    }
+
+    /// Keep a copy of the anchored collection that just closed, when an
+    /// alias needs it. A copy inside another kept collection repeats nodes
+    /// that one copies too, so it is charged to the anchor budget; copies
+    /// that do not nest are never larger than the document together.
+    fn remember_collection(
+        &mut self,
+        anchor: usize,
+        value: &Value,
+        at: usize,
+    ) -> Result<(), ParseError> {
+        if anchor == 0 {
+            return Ok(());
+        }
+        let body = self.body;
+        let aliased = self.aliased.get_or_insert_with(|| aliased_anchors(body));
+        if !aliased.contains(&anchor) {
+            return Ok(());
+        }
+        let nested = self.stack.iter().any(|f| aliased.contains(&f.anchor()));
+        let size = measure(value);
+        if nested {
+            self.anchor_nodes += size.0;
+            self.anchor_bytes += size.1;
+            let exceeded = if self.anchor_nodes > MAX_ANCHOR_NODES {
+                Some((MAX_ANCHOR_NODES, "nodes"))
+            } else if self.anchor_bytes > MAX_ANCHOR_BYTES {
+                Some((MAX_ANCHOR_BYTES, "bytes"))
+            } else {
+                None
+            };
+            if let Some((limit, unit)) = exceeded {
+                return Err(self.error(
+                    "TG0105",
+                    &format!("nested YAML anchors exceed the limit of {limit} {unit}"),
+                    at,
+                ));
+            }
+        }
+        self.keep(anchor, value, size);
+        Ok(())
+    }
+
+    fn keep(&mut self, anchor: usize, value: &Value, (nodes, bytes, depth): (usize, usize, usize)) {
         self.anchors.insert(
             anchor,
             Anchor {
@@ -482,7 +617,7 @@ impl YamlBuilder<'_> {
         };
         self.spans
             .insert(self.pointer.clone(), Span::new(self.source, start, end));
-        self.remember(anchor, &value);
+        self.remember_collection(anchor, &value, at)?;
         Ok((value, end))
     }
 
@@ -493,6 +628,7 @@ impl YamlBuilder<'_> {
         at: usize,
     ) -> Result<(), ParseError> {
         for (value, spans) in merges {
+            let members = member_spans(&spans, value.is_array());
             let sources: Vec<(String, Map<String, Value>)> = match value {
                 Value::Object(m) => vec![(String::new(), m)],
                 Value::Array(items) => items
@@ -511,14 +647,11 @@ impl YamlBuilder<'_> {
                     if map.contains_key(&k) {
                         continue;
                     }
-                    let member = format!("{prefix}/{}", escape_token(&k));
-                    let target = format!("{}/{}", self.pointer, escape_token(&k));
-                    for (suffix, span) in &spans {
-                        if let Some(rest) = suffix.strip_prefix(&member)
-                            && (rest.is_empty() || rest.starts_with('/'))
-                        {
-                            self.spans.insert(format!("{target}{rest}"), *span);
-                        }
+                    let member = escape_token(&k);
+                    let target = format!("{}/{member}", self.pointer);
+                    let own = members.get(&(prefix.as_str(), member.as_str()));
+                    for (rest, span) in own.into_iter().flatten() {
+                        self.spans.insert(format!("{target}{rest}"), *span);
                     }
                     map.insert(k, v);
                 }

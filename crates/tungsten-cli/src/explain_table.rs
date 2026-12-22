@@ -62,6 +62,14 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
          success response, or remove the pagination declaration.",
     ),
     e(
+        "GO007",
+        "A property name holds a character that encoding/json does not accept in a struct tag \
+         (a comma, quote, backslash or backtick, for example), so the field of the named Go \
+         type is not read or written by encoding/json.",
+        "Send the member through `Client.Invoke` with a map, which passes it on unchanged, and \
+         read it from `Response.Raw`; or rename the property if you control the API.",
+    ),
+    e(
         "HR001",
         "The HAR capture is larger than the import limits: its byte size, nesting depth or \
          node count is over the budget. Nothing was imported.",
@@ -265,7 +273,7 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
     e(
         "TG0124",
         "`tungsten refresh-import --apply` was interrupted: its journal under .tungsten/refresh-import/ remains, so the converted input, import report, source_sha256, pin and lock may be partly refreshed. `check` and `generate` refuse the project until it is recovered.",
-        "Run `tungsten refresh-import --resume` to finish the reviewed refresh from its staged content, or `tungsten refresh-import --rollback` to restore the backed-up files and refresh again.",
+        "Run `tungsten refresh-import --resume` to finish the reviewed refresh from its staged content, or `tungsten refresh-import --rollback` to restore the backed-up files and refresh again. If nobody started a refresh in this project (for example the journal came with a checkout), do neither: delete .tungsten/refresh-import and review its origin.",
     ),
     e(
         "TG0128",
@@ -314,8 +322,8 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
     ),
     e(
         "TG0142",
-        "An OpenAPI 3.2 `additionalOperations` entry cannot be sent: `additionalOperations` is not a map, or its key is not an RFC 9110 method token, is a case variant of a method the Path Item has a fixed field for (`get` to `query`), or is `CONNECT` or `TRACK`. Other entries compile to operations sent with their method token as written.",
-        "Use the method token the server expects, or describe the call under the matching fixed field such as `post`.",
+        "An OpenAPI 3.2 `additionalOperations` entry cannot be sent: `additionalOperations` is not a map, or its key is not an RFC 9110 method token, is a case variant of a method the Path Item has a fixed field for (`get` to `query`), or is `CONNECT` or `TRACK`. Other entries compile to operations sent with their method token as written, except under `webhooks`: a webhook entry with a custom method is left out with a warning, because receivers support the fixed methods only.",
+        "Use the method token the server expects, or describe the call or the webhook event under the matching fixed field such as `post`.",
     ),
     e(
         "TG0143",
@@ -603,7 +611,7 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
         "Declare the schema of one event under the media type. Use a discriminator only if \
          it exists inside the JSON data; the SSE event name is separate. A raw data sentinel \
          can be declared with `x-tungsten-stream-done`. See the typed Python SSE recipe at \
-         https://github.com/pboachie/tungsten/tree/release/0.1.3/examples/typed-sse.",
+         https://github.com/pboachie/tungsten/tree/main/examples/typed-sse.",
     ),
     e(
         "TG0531",
@@ -1009,12 +1017,14 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
         "An option of the experimental `mcp-python` target is not valid (a `package` or `sdk` \
          that is not a distribution name, a `module` or `sdk_module` that is not a lowercase \
          module name, a `version` or `sdk_version` that is not a version, an empty path or \
-         specifier), so its default is used.",
-        "Fix the option under `targets.mcp-python` in tungsten.yml.",
+         specifier), so its default is used. It is an error to set neither `runtime_path` nor \
+         `runtime`: the runtime is not published to a package index yet, so there is no default.",
+        "Fix the option under `targets.mcp-python` in tungsten.yml. Point `runtime_path` at \
+         `runtimes/mcp-python` of the tungsten release you use.",
     ),
     e(
         "TG0729",
-        "The experimental `mcp-python` server (the `tungsten-mcp` Python runtime) runs macros \
+        "The experimental `mcp-python` server (the `tungsten-runtime-mcp` Python runtime) runs macros \
          through the generated Python SDK, and that SDK does not emit some macros of this API \
          (see the python target's TG0730). Their tools answer a misconfiguration envelope and \
          send nothing; nothing is weakened silently.",

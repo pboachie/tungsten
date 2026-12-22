@@ -14,7 +14,7 @@ import (
 )
 
 // Version of this runtime, sent as X-Tungsten-Runtime: tungsten-go/<version>.
-const Version = "0.1.6"
+const Version = "0.2.0"
 
 // ClientCore is the engine behind every generated client: pre-flight
 // validation, auth, idempotency keys, confirmation rules, sending with
@@ -178,8 +178,9 @@ func NewClientCore(api *APIDescriptor, options ClientOptions) (*ClientCore, erro
 	}
 	if c.http == nil {
 		c.http = newHTTPClient()
-	} else if c.redirectsDisabled {
-		// Preserve the caller's transport and settings without mutating its client.
+	} else {
+		// The runtime decides every redirect itself: net/http would forward credential
+		// headers to another origin. The caller's own client is not changed.
 		copy := *c.http
 		copy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 		c.http = &copy
@@ -323,7 +324,9 @@ func (c *ClientCore) callWithPages(ctx context.Context, op *OperationDescriptor,
 }
 
 // resendRejected sends a request whose stored OAuth2 token was rejected
-// (401) once more with the refreshed token.
+// (401) once more with the refreshed token. A refresh that the caller or the
+// call deadline stopped says nothing about an earlier attempt whose outcome is
+// unknown.
 func (c *ClientCore) resendRejected(ctx context.Context, p *prepared, rejected *Error, opts CallOptions) (*Outcome, *Error) {
 	scheme := p.oauth
 	p.oauth = ""
@@ -333,6 +336,9 @@ func (c *ClientCore) resendRejected(ctx context.Context, p *prepared, rejected *
 	}
 	token, ok := c.refreshAfterRejection(ctx, scheme, strings.TrimPrefix(current, "Bearer "))
 	if !ok {
+		if p.lost != nil && ctx.Err() != nil {
+			return nil, p.lost
+		}
 		return nil, rejected
 	}
 	p.headers.set("Authorization", "Bearer "+token, true)

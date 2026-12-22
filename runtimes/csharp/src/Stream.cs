@@ -375,7 +375,7 @@ internal sealed class StreamCore
                 OpenStream fresh;
                 try
                 {
-                    fresh = await Client.OpenStreamAsync(Op, spec, args, opts, null, ct).ConfigureAwait(false);
+                    fresh = await Client.OpenStreamAsync(Op, spec, args, opts, null, null, ct).ConfigureAwait(false);
                 }
                 catch (Failure f)
                 {
@@ -486,7 +486,7 @@ internal sealed class StreamCore
             OpenStream next;
             try
             {
-                next = await Client.ReconnectAsync(Op, spec, args, opts, o, ct).ConfigureAwait(false);
+                next = await Client.ReconnectAsync(Op, spec, args, opts, o, why, ct).ConfigureAwait(false);
             }
             catch (Failure f)
             {
@@ -548,7 +548,11 @@ public sealed partial class ClientCore
         return outObj;
     }
 
-    internal async Task<OpenStream> OpenStreamAsync(OperationDescriptor op, StreamDescriptor spec, JsonNode? args, CallOptions opts, string? resumeFrom, CancellationToken ct)
+    /// <summary>
+    /// Prepares and sends a stream request. <paramref name="cut"/> is how the stream of a mutation ended
+    /// when this reconnects it; it is thrown when the reconnect is never sent.
+    /// </summary>
+    internal async Task<OpenStream> OpenStreamAsync(OperationDescriptor op, StreamDescriptor spec, JsonNode? args, CallOptions opts, string? resumeFrom, Failure? cut, CancellationToken ct)
     {
         var streamHeaders = new Dictionary<string, string>(StringComparer.Ordinal);
         var accept = "";
@@ -580,7 +584,16 @@ public sealed partial class ClientCore
             streamHeaders["Last-Event-ID"] = resumeFrom;
         }
         var streamOpts = opts with { Headers = streamHeaders };
-        var p = await PrepareAsync(op, WithStreamFlag(op, spec, args), streamOpts, Purpose.Call, null, null, ct).ConfigureAwait(false);
+        Prepared p;
+        try
+        {
+            p = await PrepareAsync(op, WithStreamFlag(op, spec, args), streamOpts, Purpose.Call, null, null, ct).ConfigureAwait(false);
+        }
+        catch (Failure) when (cut is not null)
+        {
+            throw cut;
+        }
+        p.Lost = cut?.Error;
         var result = await SendWithAsync(p, streamOpts, true, ct).ConfigureAwait(false);
         if (result.StreamBody is null || result.StreamMeta is null)
         {
@@ -612,8 +625,10 @@ public sealed partial class ClientCore
         o.Repeatable && o.Reconnects < maxReconnects && (o.Count == 0 || (o.LastId is not null && Serialize.ValidHeaderValue(o.LastId)));
 
     /// <summary>Waits as the server asked (capped, shortened by up to 25 % at random), then sends the request again with Last-Event-ID.</summary>
-    internal async Task<OpenStream> ReconnectAsync(OperationDescriptor op, StreamDescriptor spec, JsonNode? args, CallOptions opts, OpenStream old, CancellationToken ct)
+    internal async Task<OpenStream> ReconnectAsync(OperationDescriptor op, StreamDescriptor spec, JsonNode? args, CallOptions opts, OpenStream old, Dropped why, CancellationToken ct)
     {
+        // The server accepted the mutation, so a reconnect that is never sent leaves its outcome unknown.
+        var cut = Classify.IsMutation(op) ? Interrupted(op, old, why) : null;
         old.Body.Close();
         double ceiling = old.LastRetry ?? DefaultReconnectMs;
         ceiling = Math.Min(ceiling, reconnectMax.TotalMilliseconds);
@@ -625,7 +640,7 @@ public sealed partial class ClientCore
         catch (OperationCanceledException)
         {
         }
-        var fresh = await OpenStreamAsync(op, spec, args, opts, old.LastId, ct).ConfigureAwait(false);
+        var fresh = await OpenStreamAsync(op, spec, args, opts, old.LastId, cut, ct).ConfigureAwait(false);
         fresh.Count = old.Count;
         fresh.Reconnects = old.Reconnects + 1;
         fresh.LastId = old.LastId;

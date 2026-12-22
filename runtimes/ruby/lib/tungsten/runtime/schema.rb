@@ -19,12 +19,18 @@ module Tungsten
     # whole string (`\A`, `\z`) as in ECMAScript without the `m` flag; other
     # differences (Unicode property and case-folding details, `\d`, `\w` and
     # `\s` being ASCII-only in Ruby) are Onigmo's, and a pattern Onigmo
-    # cannot compile is not checked: the value is accepted and the pattern is
-    # reported (see `validate`).
+    # cannot compile, a string over MAX_PATTERN_SUBJECT characters and a match
+    # over PATTERN_TIMEOUT_S are not checked: the value is accepted and the
+    # pattern is reported (see `validate`).
     class Schema
       # A pattern that could not be checked: the value was accepted without
       # it. It never holds the value.
       PatternNote = Data.define(:path, :pattern, :reason)
+
+      # The longest string a pattern is matched against, and the seconds one
+      # match may take.
+      MAX_PATTERN_SUBJECT = 65_536
+      PATTERN_TIMEOUT_S = 1
 
       DATE = "(?:(?:[0-9][0-9][2468][048]|[0-9][0-9][13579][26]|[0-9][0-9]0[48]|[02468][048]00" \
              "|[13579][26]00)-02-29|[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])" \
@@ -60,7 +66,7 @@ module Tungsten
         def compile(source)
           @patterns_lock.synchronize do
             @patterns[source] ||= begin
-              [Regexp.new(translate(source)), nil]
+              [Regexp.new(translate(source), timeout: PATTERN_TIMEOUT_S.to_f), nil]
             rescue RegexpError, ArgumentError => e
               [nil, "it is not a regular expression this runtime can compile (Onigmo: #{e.message.sub(/: \/.*\z/m, '')})"]
             end
@@ -308,16 +314,24 @@ module Tungsten
         @notes << PatternNote.new(path: path, pattern: source, reason: reason)
       end
 
+      def pattern_limit(source, text, path)
+        re = Schema.pattern(source)
+        return unchecked(path, source, Schema.pattern_error(source)) unless re
+        if text.length > MAX_PATTERN_SUBJECT
+          return unchecked(path, source, "the value is longer than #{MAX_PATTERN_SUBJECT} characters, the most a pattern is matched against")
+        end
+
+        limit(path, "must match the pattern /#{source}/") unless re.match?(text)
+      rescue Regexp::TimeoutError
+        unchecked(path, source, "matching took longer than #{PATTERN_TIMEOUT_S} s")
+      end
+
       def string_limits(schema, text, path)
         n = Json.code_point_length(text)
         limit(path, "must have at least #{schema['min_length']} characters") if schema["min_length"] && n < schema["min_length"]
         limit(path, "must have at most #{schema['max_length']} characters") if schema["max_length"] && n > schema["max_length"]
         if (source = schema["pattern"])
-          if (re = Schema.pattern(source))
-            limit(path, "must match the pattern /#{source}/") unless re.match?(text)
-          else
-            unchecked(path, source, Schema.pattern_error(source))
-          end
+          pattern_limit(source, text, path)
         end
         format = FORMATS[schema["format"]]
         limit(path, "must be a valid #{schema['format']}") if format && !format.match?(text)

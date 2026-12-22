@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - uses: pboachie/tungsten/actions/tungsten@<commit> # <tag>
         with:
-          version: 0.1.3
+          version: 0.1.6
 ```
 
 Replace `<commit>` with the full commit SHA of a tungsten release tag and keep
@@ -38,16 +38,16 @@ the expected `failed` output, and the regenerated project passes.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | required | Release to install, for example `0.1.3`. There is no "latest". |
+| `version` | required | Release to install, for example `0.1.6`. There is no "latest". |
 | `projects` | `.` | Projects to check, one per line: a directory with `tungsten.yml` or a `tungsten*.yml` manifest. Checked in the order given; every listed project is checked even after a failure. |
-| `workspace` | empty | Instead of `projects`: a workspace root (relative to `working-directory`). The projects `tungsten workspace` discovers there are checked in its discovery order. Setting both `workspace` and a non-default `projects` fails. |
+| `workspace` | empty | Instead of `projects`: a workspace root (relative to `working-directory`). The projects `tungsten workspace` discovers there are checked in its discovery order; a project name with a control character (a line break, say) fails the step. Setting both `workspace` and a non-default `projects` fails. |
 | `workspace-projects` | empty | With `workspace`: only these project ids, one per line (`--project`; an unknown id fails with `TG0644`). |
-| `affected-files` | empty | With `workspace`: only the projects that depend on one of these files, one per line (`--affected`). tungsten decides the dependency from the manifest, its declared inputs and the files its offline compilation read; a project that does not compile counts as affected by every file. |
-| `affected-base` | empty | With `workspace`: also treat the files changed in `git diff <base>...HEAD` (both sides of a rename) as affected, for example `${{ github.event.pull_request.base.sha }}`. The base must be in the checkout (`fetch-depth: 0`). When affected files are requested and nothing changed, no project is checked and the step passes. |
+| `affected-files` | empty | With `workspace`: only the projects that depend on one of these files, one per line (`--affected`). tungsten decides the dependency from the manifest, its declared inputs, its `tungsten.lock.json`, its generated output directories and the files its offline compilation read; a project that does not compile counts as affected by every file. The lock and output directories count from 0.2.0. |
+| `affected-base` | empty | With `workspace`: also treat the files changed in `git diff <base>...HEAD` (both sides of a rename) as affected, for example `${{ github.event.pull_request.base.sha }}`. The base and the history up to the merge base must be in the checkout (`fetch-depth: 0`); the step fails when git cannot compute the diff. When affected files are requested and nothing changed, no project is checked and the step passes. |
 | `working-directory` | `.` | Directory the project paths are relative to. Project paths must stay inside it (no absolute paths, no `..`). |
 | `check` | `true` | Run `tungsten check`. |
 | `generate-check` | `true` | Run `tungsten generate --check`: writes nothing, exits 1 with `TG0901` when a generated file is missing, changed or extra. |
-| `lock-check` | `auto` | Run `tungsten lock --check`: `auto` runs it when the project directory has a `tungsten.lock.json`; `true` always (a missing lock fails); `false` never. `tungsten lock` is newer than 0.1.3: keep `auto` (without a lock) or `false` for that release. |
+| `lock-check` | `auto` | Run `tungsten lock --check`: `auto` runs it when the project directory has a `tungsten.lock.json`; `true` always (a missing lock fails); `false` never. `tungsten lock` is 0.1.6 or newer: keep `auto` (without a lock) or `false` for that release. |
 | `locked` | `false` | Pass `--locked` to check and generate (`TG0128` unless the project matches its lock; inputs are acquired offline). |
 | `strict` | `false` | Pass `--strict` to check and generate: warnings fail. |
 | `allow-external` | `false` | Start the commands of `external` targets. See the trust model. |
@@ -59,7 +59,7 @@ the expected `failed` output, and the regenerated project passes.
 Boolean inputs accept exactly `true` or `false`; anything else fails the step.
 
 `workspace`, `workspace-projects` and the affected inputs need a release that
-has `tungsten workspace` (newer than 0.1.3). Affected-project selection uses
+has `tungsten workspace` (0.1.6 or newer). Affected-project selection uses
 tungsten's own dependency evidence, so a change to an input shared by two
 projects checks both, and a change to one project's spec checks only that one:
 
@@ -102,7 +102,7 @@ example) and runs with the job's environment, like any `run:` step; the
 action does not pass the install token to it. tungsten bounds each run with
 `--timeout-ms` (default 30 s) and `--max-calls`, and its report is the mock's
 bounded summary. Scenarios need a release that has `tungsten scenario`
-(newer than 0.1.3).
+(0.1.6 or newer).
 
 ```yaml
       - uses: pboachie/tungsten/actions/tungsten@<commit> # <tag>
@@ -170,6 +170,10 @@ tungsten starts with the job's privileges. So:
   is unsandboxed code.
 - Inputs reach the shell through environment variables, never by expression
   interpolation, so a branch name or input value cannot inject commands.
+- File names, manifest values, diagnostics and git messages cannot run
+  workflow commands: the step prints everything but its own groups and
+  annotations with command processing stopped (`::stop-commands::` with a
+  random token). The log therefore shows `::stop-commands::` lines.
 - The action needs `contents: read` only, uses no secrets and writes nothing
   to the repository. Use the `pull_request` trigger, not `pull_request_target`,
   and keep publishing or deploying in a separate workflow that runs on trusted

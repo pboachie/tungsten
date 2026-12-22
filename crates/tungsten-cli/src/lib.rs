@@ -19,6 +19,7 @@ mod explain_table;
 mod html;
 mod input;
 pub mod output;
+mod paths;
 mod policy;
 pub mod render;
 mod stats;
@@ -523,7 +524,9 @@ fn emit_human(report: Report, color: bool, stdout: &mut dyn Write, stderr: &mut 
     }
     let _ = stderr.write_all(report.rendered.as_bytes());
     let mut code = report.exit;
-    if !report.human.is_empty() && write_or_internal(stdout, &report.human) != exit::OK {
+    if !report.human.is_empty()
+        && write_or_internal(stdout, &render::escape_controls(&report.human)) != exit::OK
+    {
         code = exit::INTERNAL;
     }
     if let Some(err) = &report.error {

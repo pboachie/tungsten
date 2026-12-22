@@ -104,14 +104,14 @@ def decode_body(data: bytes, headers: Mapping[str, str], declared: str | None) -
                 continue
             try:
                 values.append(parse_json(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 return DecodedBody(raw, False, True, False, True, index + 1)
         return DecodedBody(values, False, False, False, True)
     if is_json_media(media):
         raw = _text(data)
         try:
             return DecodedBody(parse_json(raw), True, False, False)
-        except ValueError:
+        except (ValueError, RecursionError):
             return DecodedBody(raw, False, True, False)
     if (
         media == ""
@@ -124,7 +124,7 @@ def decode_body(data: bytes, headers: Mapping[str, str], declared: str | None) -
         if media == "" and _JSON_START.match(raw) is not None:
             try:
                 return DecodedBody(parse_json(raw), True, False, False)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         return DecodedBody(raw, False, False, False)
     return DecodedBody(data, False, False, False)

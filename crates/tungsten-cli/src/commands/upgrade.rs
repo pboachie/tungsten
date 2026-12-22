@@ -202,6 +202,8 @@ pub enum FindingKind {
     Staging,
     /// The clean-consumer command did not pass.
     ConsumerCheckFailed,
+    /// `--target` left configured targets out, so apply keeps the lock.
+    PartialSelection,
 }
 
 /// What this rehearsal established, kept apart so that a compatible
@@ -288,7 +290,7 @@ pub(crate) struct ApplyPlan {
     /// recomputes it, so any change to inputs or configuration is detected.
     pub proposed_recipe: String,
     /// Replace the project's lock with the proposed one (only when the
-    /// project had a lock).
+    /// project had a lock and every configured target was rehearsed).
     pub write_lock: bool,
     /// False when a blocking finding was reported.
     pub applicable: bool,
@@ -491,6 +493,25 @@ pub(crate) fn rehearse(args: &UpgradeRehearseArgs, env: &CliEnv) -> Report {
         }
     }
 
+    let omitted: Vec<&str> = compiled
+        .config
+        .iter()
+        .flat_map(|config| config.targets.keys())
+        .filter(|name| !names.contains(name))
+        .map(String::as_str)
+        .collect();
+    if locked.is_some() && !omitted.is_empty() {
+        findings.push(RehearsalFinding {
+            kind: FindingKind::PartialSelection,
+            subject: LOCK_FILE.to_string(),
+            detail: format!(
+                "not rehearsed: {}; applying this rehearsal leaves the lock unchanged. After upgrading every target, rehearse and apply once without --target, or run `tungsten lock --update`",
+                omitted.join(", ")
+            ),
+            blocking: false,
+        });
+    }
+
     // External emitters are never started: a rehearsal label is no sandbox.
     let project = Project::of(&args.path, env).with_no_external(true);
     let prepared = prepare(ir, &names);
@@ -650,17 +671,27 @@ pub(crate) fn rehearse(args: &UpgradeRehearseArgs, env: &CliEnv) -> Report {
             manifest: recipe.project.manifest.clone(),
             base_lock: locked.map(|l| l.recipe_digest.clone()),
             proposed_recipe: recipe.recipe_digest.clone(),
-            write_lock: locked.is_some(),
+            write_lock: locked.is_some() && omitted.is_empty(),
             applicable,
             targets: vec![],
         };
         let shown = workspace.display().to_string();
         commands.push(format!("tungsten upgrade apply {path} --workspace {shown}"));
+        // The proposed lock is staged as apply would write it. An emitter
+        // error is already a blocking finding.
+        let proposed = lock::keep_outputs(
+            recipe.clone(),
+            &input::join(&base, LOCK_FILE),
+            &manifest,
+            &compiled,
+            env,
+        )
+        .unwrap_or(recipe);
         result.commands = commands;
         match stage(
             workspace,
             plan,
-            &recipe,
+            &proposed,
             ir,
             staged,
             consumer.as_ref(),

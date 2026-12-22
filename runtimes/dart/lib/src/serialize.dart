@@ -43,6 +43,7 @@ final class _Part {
     this.data,
     this.filename,
     this.contentType,
+    this.headers = const [],
   });
 
   final String name;
@@ -51,6 +52,7 @@ final class _Part {
   final List<int>? data;
   final String? filename;
   final String? contentType;
+  final List<(String, String)> headers;
 }
 
 abstract final class _Serialize {
@@ -347,6 +349,51 @@ abstract final class _Serialize {
     return out;
   }
 
+  /// The form fields that are sent, still structured, so that redaction
+  /// reaches values inside objects and arrays.
+  static Map<String, Object?> _sentForm(Map<Object?, Object?> value) {
+    final out = <String, Object?>{};
+    for (final e in value.entries) {
+      var item = e.value;
+      if (item is List) {
+        item = [
+          for (final x in item)
+            if (x != null) x,
+        ];
+        if (item.isEmpty) continue;
+      }
+      if (item != null) out['${e.key}'] = item;
+    }
+    return out;
+  }
+
+  /// Redacted form fields as shown: each value as text, a repeated key as an
+  /// array of every value sent.
+  static Object? _shownForm(Object? redacted) => redacted is! Map
+      ? redacted
+      : <String, Object?>{
+          for (final e in redacted.entries)
+            '${e.key}': switch (e.value) {
+              [final only] => scalar(only),
+              final List<Object?> all => [for (final x in all) scalar(x)],
+              final item => scalar(item),
+            },
+        };
+
+  /// Redacted multipart fields as shown: objects as they are, other values
+  /// as text.
+  static Object? _shownParts(Object? redacted) {
+    Object? part(Object? x) => x is Map ? x : scalar(x);
+    if (redacted is! Map) return redacted;
+    return <String, Object?>{
+      for (final e in redacted.entries)
+        '${e.key}': switch (e.value) {
+          final List<Object?> all => [for (final x in all) part(x)],
+          final item => part(item),
+        },
+    };
+  }
+
   /// Encodes a body per its descriptor; a [_SerializationError] when the
   /// value does not fit. [redact] renders the shown body.
   static Object encodeBody(
@@ -366,17 +413,16 @@ abstract final class _Serialize {
           for (final (k, v) in list)
             '${encodeFormComponent(k)}=${encodeFormComponent(v)}',
         ].join('&');
-        final shown = <String, Object?>{for (final (k, v) in list) k: v};
         final bytes = utf8.encode(text);
         return _Encoded(
           empty: false,
           bytes: bytes,
           contentType: media,
-          display: redact(shown),
+          display: _shownForm(redact(_sentForm(value as Map))),
           hashed: bytes,
         );
       case 'multipart':
-        return _multipart(value, redact, desc?.partContentTypes ?? const {});
+        return _multipart(value, redact, desc);
       case 'bytes':
         final List<int> data;
         final bin = Binary.tryFrom(value);
@@ -443,7 +489,7 @@ abstract final class _Serialize {
   static Object _multipart(
     Object? value,
     Object? Function(Object? display) redact,
-    Map<String, String> declaredParts,
+    BodyDescriptor? desc,
   ) {
     if (value is! Map) {
       return _SerializationError(
@@ -465,9 +511,24 @@ abstract final class _Serialize {
             ]
           : [item];
       final shown = <Object?>[];
-      final declared = declaredParts[k];
+      final declared = desc?.partContentTypes[k];
       final declaredJson = declared != null &&
           _Classify.jsonMedia(declared.split(';').first.trim().toLowerCase());
+      final headers = <(String, String)>[];
+      for (final (name, text)
+          in desc?.partHeaders[k] ?? const <(String, String)>[]) {
+        // Content-Disposition and Content-Type are the part's own.
+        final lower = name.toLowerCase();
+        if (lower == 'content-disposition' || lower == 'content-type') continue;
+        if (!validHeaderName(name) || !validHeaderValue(text)) {
+          return _SerializationError(
+            'body',
+            'multipart part headers with valid names and values',
+            value,
+          );
+        }
+        headers.add((name, text));
+      }
       for (final x in list) {
         final bin = Binary.tryFrom(x);
         if (bin != null) {
@@ -488,6 +549,7 @@ abstract final class _Serialize {
               data: bin.data,
               filename: bin.filename ?? k,
               contentType: contentType,
+              headers: headers,
             ),
           );
         } else if (x is Map) {
@@ -497,6 +559,7 @@ abstract final class _Serialize {
               _PartKind.json,
               text: Json.text(x),
               contentType: declaredJson ? declared : 'application/json',
+              headers: headers,
             ),
           );
           shown.add(x);
@@ -507,12 +570,15 @@ abstract final class _Serialize {
               _PartKind.json,
               text: declaredJson ? Json.text(x) : scalar(x),
               contentType: declared,
+              headers: headers,
             ),
           );
-          shown.add(scalar(x));
+          shown.add(x);
         } else {
-          parts.add(_Part(k, _PartKind.text, text: scalar(x)));
-          shown.add(scalar(x));
+          parts.add(
+            _Part(k, _PartKind.text, text: scalar(x), headers: headers),
+          );
+          shown.add(x);
         }
       }
       display[k] = item is List ? shown : (shown.isEmpty ? null : shown.first);
@@ -520,7 +586,7 @@ abstract final class _Serialize {
     return _Encoded(
       empty: false,
       parts: parts,
-      display: redact(display),
+      display: _shownParts(redact(display)),
       hashed: utf8.encode(Json.canonical(value)),
     );
   }
@@ -538,6 +604,13 @@ abstract final class _Serialize {
         .replaceAll('\r', '%0D')
         .replaceAll('\n', '%0A');
     void add(String s) => out.add(utf8.encode(s));
+    void addHeaders(_Part p) {
+      for (final (name, value) in p.headers) {
+        add('$name: $value\r\n');
+      }
+      add('\r\n');
+    }
+
     for (final p in parts) {
       add('--$boundary\r\n');
       switch (p.kind) {
@@ -546,16 +619,17 @@ abstract final class _Serialize {
             'Content-Disposition: form-data; name="${quote(p.name)}"; '
             'filename="${quote(p.filename ?? p.name)}"\r\n',
           );
-          add('Content-Type: ${p.contentType}\r\n\r\n');
+          add('Content-Type: ${p.contentType}\r\n');
+          addHeaders(p);
           out.add(p.data ?? const []);
         case _PartKind.json:
           add('Content-Disposition: form-data; name="${quote(p.name)}"\r\n');
-          add('Content-Type: ${p.contentType ?? 'application/json'}\r\n\r\n');
+          add('Content-Type: ${p.contentType ?? 'application/json'}\r\n');
+          addHeaders(p);
           add(p.text ?? '');
         case _PartKind.text:
-          add(
-            'Content-Disposition: form-data; name="${quote(p.name)}"\r\n\r\n',
-          );
+          add('Content-Disposition: form-data; name="${quote(p.name)}"\r\n');
+          addHeaders(p);
           add(p.text ?? '');
       }
       add('\r\n');

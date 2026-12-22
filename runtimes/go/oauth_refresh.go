@@ -27,6 +27,10 @@ type oauthRefresh struct {
 	deadline time.Time
 }
 
+// maxOAuthRereads bounds how often one acquisition reads the store again
+// because another caller's refresh committed first.
+const maxOAuthRereads = 8
+
 func oauthChanged() *tokenFailure {
 	return &tokenFailure{message: "OAuth session changed; authorize again."}
 }
@@ -43,9 +47,14 @@ func (c *ClientCore) managedStoredToken(ctx context.Context, scheme string, forc
 	if flow, _ := c.codeFlow(scheme); flow == nil {
 		return StoredToken{}, oauthChanged()
 	}
-	for {
+	limit := time.Now().Add(c.tokenAttemptTimeout())
+	var origin oauthSession
+	for reads := 0; ; reads++ {
 		c.oauth.mu.Lock()
 		s := c.oauthSessionLocked(scheme)
+		if reads == 0 {
+			origin = *s
+		}
 		version := oauthVersion{s.generation, s.epoch}
 		if !c.oauthCurrentLocked(scheme, version) {
 			c.oauth.mu.Unlock()
@@ -98,6 +107,12 @@ func (c *ClientCore) managedStoredToken(ctx context.Context, scheme string, forc
 			return StoredToken{}, oauthCanceled()
 		}
 		if !c.oauthCurrent(scheme, result.version) {
+			// No token was handed out yet, so one that another refresh of the
+			// same login replaced is read again; a logout or new login refuses.
+			// An explicit Refresh, which names no rejected token, refuses too.
+			if (!force || rejected != "") && reads < maxOAuthRereads && time.Now().Before(limit) && c.oauthSameLogin(scheme, origin) {
+				continue
+			}
 			return StoredToken{}, oauthChanged()
 		}
 		// A forced caller can arrive after a fresh-token owner already decided
@@ -107,6 +122,13 @@ func (c *ClientCore) managedStoredToken(ctx context.Context, scheme string, forc
 		}
 		return cloneStoredToken(result.stored), nil
 	}
+}
+
+// oauthSameLogin reports whether only refreshes moved the session since origin.
+func (c *ClientCore) oauthSameLogin(scheme string, origin oauthSession) bool {
+	c.oauth.mu.Lock()
+	defer c.oauth.mu.Unlock()
+	return c.oauthActiveLocked(scheme, origin.generation) && c.oauthSessionLocked(scheme).logins == origin.logins
 }
 
 func (c *ClientCore) runOAuthRefresh(key oauthRefreshKey, flight *oauthRefresh) {

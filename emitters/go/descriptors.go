@@ -384,8 +384,19 @@ func (g *gen) descriptorLit(p *opPlan) string {
 		}
 		var declared []string
 		for _, part := range body.content.Parts {
+			fields := "Name: " + goString(part.Name)
 			if part.ContentType != nil {
-				declared = append(declared, fmt.Sprintf("{Name: %s, ContentType: %s}", goString(part.Name), goString(*part.ContentType)))
+				fields += ", ContentType: " + goString(*part.ContentType)
+			}
+			if len(part.Headers) > 0 {
+				headers := make([]string, len(part.Headers))
+				for i, h := range part.Headers {
+					headers[i] = fmt.Sprintf("{Name: %s, Value: %s}", goString(h.Name), goString(h.Value))
+				}
+				fields += ", Headers: []tungsten.PartHeader{" + strings.Join(headers, ", ") + "}"
+			}
+			if part.ContentType != nil || len(part.Headers) > 0 {
+				declared = append(declared, "{"+fields+"}")
 			}
 		}
 		if len(declared) > 0 {

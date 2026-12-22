@@ -36,12 +36,17 @@ Compatibility helpers retain application-owned custom-scheme policy.
 
 ## Limits
 
+F# reads a qualified name in an expression as a union case before a type, so
+where a union has a case with the name of a model (`Pet.Cat` and `Cat`),
+`Models.Cat.FromJson(node, decoder)` does not compile. Write
+`Codec.model<Models.Cat> node decoder`, as the generated code does.
+
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
-wildcards); a file part's own media type wins. The entry's `headers` are not
-sent (the TypeScript, Python and Rust runtimes send those with a fixed
-value), and neither is positional or nested multipart encoding. Unreleased
-0.2.0 only.
+wildcards); a file part's own media type wins. Of the entry's `headers`, only
+those whose schema fixes one value (`const` or a one-value `enum`) are sent,
+on every part of the field; others are not, and neither is positional or
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -53,7 +58,7 @@ default case (read with `Codec.tagOption`); its own field types then apply.
 Without `defaultMapping` such an object is refused. A value that is not an
 object is always refused.
 
-In unreleased 0.2.0, the total operation deadline is the .NET runtime's: set `Deadline` (a
+The total operation deadline is the .NET runtime's: set `Deadline` (a
 `TimeSpan`) on `ClientOptions` or per call with `CallOptions(Deadline = TimeSpan.FromSeconds 5.0)`.
 Unlike the per-attempt `Timeout`, it bounds one logical call across authentication, idempotency-key
 reservation, retries and backoff, response bodies and verification, and a whole traversal, poll or
@@ -63,7 +68,7 @@ generated method (and of the token an `Async` workflow carries), which still can
 limits listed in the C# runtime's README apply. Default: no total deadline.
 
 OAuth helpers returned by generated F# clients are the C# runtime's `OAuthFlow`.
-In unreleased 0.2.0, `AuthorizationUrl` returns a managed attempt; complete it with
+`AuthorizationUrl` returns a managed attempt; complete it with
 its handle, full callback URL and owning session/listener binding. Explicitly
 qualify S256 support and issuer defense. Cancellation, local logout, fenced
 stores, mutation epochs and code/refresh response limits come from that core;
@@ -82,7 +87,7 @@ Schema `pattern` values are ECMAScript expressions; the C# runtime rewrites them
 it cannot check as a `PATTERN_UNCHECKED` diagnostic through `ClientOptions.OnDiagnostic`; see
 [Schema patterns](../csharp/README.md#schema-patterns) for the remaining differences.
 
-Scope of the F# target in 0.2.0 (decided, not planned work):
+Scope of the F# target (decided, not planned work):
 
 - **Task API only.** Calls return `Task<Result<_, Diagnostic>>` and pages and streams are
   `IAsyncEnumerable`. There is no `Async<_>` surface; from `async { }` use `Async.AwaitTask`.
@@ -113,9 +118,9 @@ No runtime ships a file-backed OAuth token store. Provide an application-owned
 token-store implementation when tokens must survive process restarts; protect
 stored credentials and avoid logging them.
 
-Availability: `Tungsten.Runtime.FSharp` is not published on NuGet. Build it from
-source as in Install from source. It depends on `Tungsten.Runtime`, which is on
-NuGet at 0.1.3, but the 0.2.0 behavior described here needs the matching source.
+Availability: `Tungsten.Runtime.FSharp` and the `Tungsten.Runtime` it depends on
+are published on NuGet with each release. Use the version of your compiler, or
+build both from matching source as in Install from source.
 
 ## License
 

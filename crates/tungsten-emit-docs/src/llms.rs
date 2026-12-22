@@ -11,8 +11,8 @@
 use std::fmt::Write as _;
 
 use tungsten_emit::args::{BodyArg, args_layout};
-use tungsten_emit::header_text;
 use tungsten_emit::schema::{collapse_whitespace, prune_sentences};
+use tungsten_emit::{header_text, xml_comment};
 use tungsten_ir::{
     ErrorModel, Ir, Operation, OperationStatus, PreviewMode, Remediation, Response, ResponseKind,
     Retryable, StatusMatch,
@@ -183,7 +183,7 @@ fn planned_section(model: &Model<'_>, out: &mut String, full: bool) {
 }
 
 fn footer(ir: &Ir, out: &mut String) {
-    let header = header_text(ir).replace("--", "- -");
+    let header = xml_comment(&header_text(ir));
     let _ = write!(out, "\n<!-- {} -->\n", header.replace('\n', " "));
 }
 

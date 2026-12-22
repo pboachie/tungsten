@@ -17,8 +17,8 @@
 //!   module whose `from_json` decodes the shape it stands for.
 
 use serde_json::Value;
-use tungsten_emit::Writer;
 use tungsten_emit::sdk::{AllOfPlan, TypeKind, UnionPlan};
+use tungsten_emit::{Writer, comment_text};
 use tungsten_ir::{Field, NamedType, Presence, Shape};
 
 use crate::context::Gen;
@@ -266,7 +266,7 @@ fn record(g: &Gen<'_, '_>, w: &mut Writer, name: &str, fields: &[&Field], names:
         w.blank();
         comment(w, &line);
         if !text.is_empty() {
-            for l in text.lines() {
+            for l in comment_text(&text).lines() {
                 w.line(format!("#   {}", l.trim_end()).trim_end());
             }
         }

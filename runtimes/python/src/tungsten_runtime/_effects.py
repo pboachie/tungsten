@@ -40,6 +40,8 @@ class AttemptRequest:
     idle_ms: float | None = None
     deadline_ms: float | None = None
     max_response_bytes: int | None = None
+    #: The URL with its secrets redacted, for the HTTP client's request log.
+    display_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +53,11 @@ class Answered:
     body: bytes | None
     #: Why the body could not be read: the deadline or a broken connection.
     body_failure: Literal["timeout", "broken", "oversized"] | None
+    #: Decoded body bytes read, whether or not the body was complete.
+    received: int = 0
+    #: With ``oversized``: the content coding the body was refused for, unread,
+    #: as text for a message (``content coding 'gzip, gzip'``).
+    refused_coding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +207,15 @@ class StoreReserve:
     key: str
 
 
+@dataclass(frozen=True, slots=True)
+class Track:
+    """Give the driver ``report``, the first effect of a public call: the
+    envelope of what the call changed, or may have, so far, or None. It is what
+    the caller of a cancelled call is told."""
+
+    report: Callable[[], object]
+
+
 class PollExpired(Exception):
     """The absolute polling deadline elapsed."""
 
@@ -238,6 +254,7 @@ Effect = (
     | Emit
     | ReadChunk
     | CloseStream
+    | Track
 )
 
 

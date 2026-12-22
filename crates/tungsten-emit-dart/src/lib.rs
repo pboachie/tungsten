@@ -248,7 +248,7 @@ pub fn namer_options() -> NamerOptions {
     members.push("core".into());
     reserved.insert(Scope::Members, members.clone());
     let mut client = members;
-    client.extend(["close", "dispatch", "macros", "oauth"].map(String::from));
+    client.extend(["close", "descriptors", "dispatch", "macros", "oauth"].map(String::from));
     reserved.insert(Scope::Client, client);
     reserved.insert(Scope::Macros, object);
     reserved.insert(Scope::Arguments, vec!["options".into()]);

@@ -49,6 +49,12 @@ let binary: Dec<Binary> = fun n d -> Decoder.Binary(n, d)
 /// Any JSON value, copied (JSON null is `null`).
 let any: Dec<JsonNode> = fun n d -> Decoder.Any(n, d)
 
+/// A generated model, by its type. Generated code uses it where a union case
+/// has the name of the model: there the expression `Models.Cat.FromJson` means
+/// the case, but a type argument is always the type.
+let inline model< ^T when ^T: (static member FromJson: JsonNode * Decoder -> ^T)> (node: JsonNode) (d: Decoder) : ^T =
+    (^T: (static member FromJson: JsonNode * Decoder -> ^T) (node, d))
+
 /// An array as an F# list.
 let list (item: Dec<'T>) : Dec<'T list> =
     fun n d -> Decoder.List(n, d, func item) |> List.ofSeq

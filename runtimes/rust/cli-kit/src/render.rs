@@ -11,6 +11,8 @@ use tungsten_runtime::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Style {
     pub on: bool,
+    /// The stream is a terminal, which acts on control characters.
+    pub terminal: bool,
 }
 
 impl Style {
@@ -62,10 +64,46 @@ pub(crate) fn json_doc(v: &Value, pretty: bool) -> String {
     text.unwrap_or_else(|_| "null".into())
 }
 
-/// The human form of a success body: a string as is, anything else as
-/// indented JSON.
+/// `text` with its control characters (C0, DEL and C1) shown as `\u{..}`, so
+/// that text of a server cannot drive the terminal. Newlines and tabs stay.
+pub(crate) fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// [`printable`] for a value inside one line: newlines and tabs too.
+pub(crate) fn printable_line(text: &str) -> String {
+    printable(text)
+        .replace('\n', "\\u{a}")
+        .replace('\t', "\\u{9}")
+}
+
+/// JSON text with DEL and C1 characters escaped as well (JSON itself
+/// escapes only C0); the same value for a JSON reader.
+pub(crate) fn printable_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The human form of a success body: a string as is (with its control
+/// characters escaped on a terminal), anything else as indented JSON.
 pub(crate) fn human_value(v: &Value, style: Style) -> String {
     match v {
+        Value::String(s) if style.terminal => printable(s),
         Value::String(s) => s.clone(),
         other => {
             let mut out = String::new();
@@ -114,7 +152,7 @@ fn write_value(out: &mut String, v: &Value, depth: usize, style: Style) {
 }
 
 fn quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+    serde_json::to_string(s).map_or_else(|_| "\"\"".into(), |s| printable_json(&s))
 }
 
 fn category_name(d: &Diagnostic) -> String {
@@ -127,21 +165,25 @@ fn category_name(d: &Diagnostic) -> String {
 /// The human form of a failed call, for standard error.
 pub(crate) fn error_human(d: &Diagnostic, style: Style) -> String {
     let mut head = format!("{} {}", style.red("error"), style.bold(&category_name(d)));
-    head.push_str(&format!(" · {}", d.operation));
+    head.push_str(&format!(" · {}", printable_line(&d.operation)));
     if let Some(status) = d.http_status {
         head.push_str(&format!(" · HTTP {status}"));
     }
     if let Some(code) = &d.code {
-        head.push_str(&format!(" · {code}"));
+        head.push_str(&format!(" · {}", printable_line(code)));
     }
-    let mut lines = vec![head, format!("  remediation: {}", d.remediation)];
+    let mut lines = vec![
+        head,
+        format!("  remediation: {}", printable(&d.remediation)),
+    ];
     if let Some(p) = &d.failed_parameter {
-        let mut line = format!("  parameter: {p}");
+        let mut line = format!("  parameter: {}", printable_line(p));
         if let Some(e) = &d.expected {
-            line.push_str(&format!(" (expected {e})"));
+            line.push_str(&format!(" (expected {})", printable_line(e)));
         }
         if !d.received_value.is_null() {
-            line.push_str(&format!(" (received {})", d.received_value));
+            let received = printable_json(&d.received_value.to_string());
+            line.push_str(&format!(" (received {received})"));
         }
         lines.push(line);
     }
@@ -156,10 +198,10 @@ pub(crate) fn error_human(d: &Diagnostic, style: Style) -> String {
     };
     lines.push(format!("  retryable: {retry}"));
     if let Some(n) = &d.next_action {
-        lines.push(format!("  next: {n}"));
+        lines.push(format!("  next: {}", printable_line(n)));
     }
     if let Some(id) = &d.request_id {
-        lines.push(format!("  request id: {id}"));
+        lines.push(format!("  request id: {}", printable_line(id)));
     }
     lines.join("\n")
 }
@@ -214,17 +256,37 @@ pub(crate) fn preview_json(p: &PreviewResult) -> Map<String, Value> {
     m
 }
 
+/// [`human_value`] inside a preview, which escapes control characters in a
+/// pipe too: it describes a value, it is not the value.
+fn shown_value(v: &Value, style: Style) -> String {
+    human_value(
+        v,
+        Style {
+            terminal: true,
+            ..style
+        },
+    )
+}
+
 fn request_lines(r: &RenderedRequest, indent: &str, style: Style, lines: &mut Vec<String>) {
-    lines.push(format!("{indent}{} {}", r.method.as_str(), r.url));
+    lines.push(format!(
+        "{indent}{} {}",
+        r.method.as_str(),
+        printable_line(&r.url)
+    ));
     if !r.headers.is_empty() {
         lines.push(format!("{indent}headers"));
         for (k, v) in &r.headers {
-            lines.push(format!("{indent}  {k}: {v}"));
+            lines.push(format!(
+                "{indent}  {}: {}",
+                printable_line(k),
+                printable_line(v)
+            ));
         }
     }
     if !r.body.is_null() {
         lines.push(format!("{indent}body"));
-        for l in human_value(&r.body, style).lines() {
+        for l in shown_value(&r.body, style).lines() {
             lines.push(format!("{indent}  {l}"));
         }
     }
@@ -237,7 +299,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
         "{} · {} · {}",
         style.bold("Preview"),
         safety_name(p.safety),
-        p.operation
+        printable_line(&p.operation)
     )];
     match &p.steps {
         Some(steps) => {
@@ -254,7 +316,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
                     None => lines.push("     (arguments come from an earlier step)".into()),
                 }
                 for e in &s.effects {
-                    lines.push(format!("     • {e}"));
+                    lines.push(format!("     • {}", printable_line(e)));
                 }
             }
         }
@@ -263,7 +325,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
     if p.steps.is_none() && !p.effects.is_empty() {
         lines.push("  effects".into());
         for e in &p.effects {
-            lines.push(format!("    • {e}"));
+            lines.push(format!("    • {}", printable_line(e)));
         }
     } else if let Some(steps) = &p.steps
         && !p.effects.is_empty()
@@ -271,12 +333,12 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
     {
         lines.push("  effects".into());
         for e in &p.effects {
-            lines.push(format!("    • {e}"));
+            lines.push(format!("    • {}", printable_line(e)));
         }
     }
     if let Some(s) = &p.server_preview {
         lines.push("  server preview".into());
-        for l in human_value(s, style).lines() {
+        for l in shown_value(s, style).lines() {
             lines.push(format!("    {l}"));
         }
     }

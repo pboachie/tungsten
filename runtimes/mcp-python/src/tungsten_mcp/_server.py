@@ -6,6 +6,7 @@ only; diagnostics go to standard error."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -60,11 +61,16 @@ def check_mode(manifest: Mapping[str, Any], override: str | None, variable: str)
     return override
 
 
+#: How long closing the client of one request may take, in seconds.
+_CLOSE_SECONDS = 5.0
+
+
 class Sessions:
     """The tool session of each MCP session: its own client core, so
     confirmation tokens and shown-once state never cross sessions. Over stdio
     there is one; over HTTP, one per ``Mcp-Session-Id``, closed once the SDK's
-    session manager has dropped that session (DELETE, idle timeout)."""
+    session manager has dropped that session (DELETE, idle timeout). A request
+    without one gets its own, which ``release`` closes after the request."""
 
     def __init__(self, catalog: Catalog, options: ServerOptions, shared: bool) -> None:
         self._catalog = catalog
@@ -81,9 +87,10 @@ class Sessions:
         request = getattr(ctx, "request", None)
         headers = getattr(request, "headers", None)
         session_id = headers.get("mcp-session-id") if headers is not None else None
-        if not session_id:
-            # No MCP session to attach state to: a fresh core per request, so a
-            # confirmation token never outlives the request that made it.
+        if not session_id or (self.live is not None and session_id not in self.live()):
+            # No MCP session to attach state to (the per-request protocol ignores
+            # the header): a fresh core per request, so a confirmation token
+            # never outlives the request that made it.
             return Session(self._catalog, self._options)
         session = self._by_id.get(session_id)
         if session is None:
@@ -91,12 +98,23 @@ class Sessions:
             self._by_id[session_id] = session
         return session
 
+    async def release(self, session: Session) -> None:
+        """Close ``session`` after its request, unless it belongs to an MCP
+        session. A cancelled request does not interrupt the closing."""
+        if session is self._shared or any(session is kept for kept in self._by_id.values()):
+            return
+        with contextlib.suppress(Exception), anyio.move_on_after(_CLOSE_SECONDS, shield=True):
+            await session.aclose()
+
     async def _prune(self) -> None:
         if self.live is None:
             return
         live = set(self.live())
         for session_id in [i for i in self._by_id if i not in live]:
-            await self._by_id.pop(session_id).aclose()
+            # Another request may have pruned it while this one was closing the last.
+            ended = self._by_id.pop(session_id, None)
+            if ended is not None:
+                await ended.aclose()
 
     async def aclose(self) -> None:
         sessions = [self._shared] if self._shared is not None else list(self._by_id.values())
@@ -120,7 +138,11 @@ def create_server(options: ServerOptions, shared: bool = True) -> tuple[Server[A
         return listed
 
     async def on_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
-        result = await (await sessions.get(ctx)).call(params.name, params.arguments)
+        session = await sessions.get(ctx)
+        try:
+            result = await session.call(params.name, params.arguments)
+        finally:
+            await sessions.release(session)
         return types.CallToolResult.model_validate(result)
 
     server: Server[Any] = Server(

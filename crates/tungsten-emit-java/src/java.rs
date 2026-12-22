@@ -98,7 +98,9 @@ pub fn javadoc(w: &mut Writer, text: &str) {
 /// (sorted, without repeats).
 pub fn file(ir: &Ir, package: &str, imports: &[String]) -> Writer {
     let mut w = Writer::new("    ");
-    w.line(header(CommentStyle::DoubleSlash, ir));
+    // javac reads unicode escapes in comments too; a doubled backslash never
+    // starts one.
+    w.line(header(CommentStyle::DoubleSlash, ir).replace('\\', "\\\\"));
     w.line(format!("package {package};"));
     let mut sorted: Vec<&String> = imports.iter().collect();
     sorted.sort();

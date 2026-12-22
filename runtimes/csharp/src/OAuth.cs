@@ -271,7 +271,10 @@ public sealed partial class ClientCore
     public const long ExpirySkewMs = 30000;
 
     private readonly SemaphoreSlim clientCredentialsLock = new(1, 1);
-    private readonly Dictionary<string, (string Token, long ExpiresAt)> clientCredentialsTokens = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Token, long ExpiresAt)> clientCredentialsTokens = new(StringComparer.Ordinal);
+
+    /// <summary>The most decoded bytes a client-credentials token response may have.</summary>
+    private const int MaxClientCredentialsResponseBytes = 1_048_576;
 
     /// <summary>The authorization-code helpers of a scheme.</summary>
     public OAuthFlow OAuth(string scheme) => new(this, scheme);
@@ -372,7 +375,8 @@ public sealed partial class ClientCore
             }
             return (null, new TokenFailure(
                 $"The OAuth2 token endpoint for {scheme} answered HTTP {outcome.Status}{named}; check the code or refresh token, client credentials and redirect URI.",
-                outcome.Status >= 400 && outcome.Status < 500));
+                // A timeout, an early request or a rate limit says nothing about the grant.
+                outcome.Status is >= 400 and < 500 and not (408 or 425 or 429)));
         }
         string StringAt(string path) => Util.GetPathStr(decoded.Value, decoded.Has, path, out var v) && Json.TryString(v, out var s) ? s : "";
         var access = StringAt("access_token");
@@ -403,6 +407,18 @@ public sealed partial class ClientCore
         }, null);
     }
 
+    /// <summary>Forgets the cached client-credentials token a 401 answered, so the next call fetches one; a newer one stays.</summary>
+    private void DropRejectedToken(List<HeaderEntry> sent)
+    {
+        foreach (var header in sent.Where(h => string.Equals(h.Name, "authorization", StringComparison.OrdinalIgnoreCase)))
+        {
+            foreach (var cached in clientCredentialsTokens.Where(c => header.Value == "Bearer " + c.Value.Token))
+            {
+                clientCredentialsTokens.TryRemove(cached);
+            }
+        }
+    }
+
     /// <summary>Fetches (and caches) an OAuth2 client-credentials token; one request at a time per client.</summary>
     private async Task<(string? Token, string? Problem)> ClientCredentialsTokenAsync(Satisfier s, CancellationToken ct)
     {
@@ -424,6 +440,7 @@ public sealed partial class ClientCore
             var outcome = await Transport.AttemptAsync(http, new AttemptRequest
             {
                 Url = s.TokenUrl,
+                MaxResponseBytes = MaxClientCredentialsResponseBytes,
                 Method = "POST",
                 Headers = new List<HeaderEntry>
                 {
@@ -434,6 +451,10 @@ public sealed partial class ClientCore
                 Body = new Payload { Bytes = Util.Utf8.GetBytes(string.Join("&", form)) },
                 Timeout = TokenAttemptTimeout(),
             }, ct).ConfigureAwait(false);
+            if (outcome.BodyFailure == "oversized")
+            {
+                return (null, $"The OAuth2 token endpoint for {s.Name} returned a response larger than {MaxClientCredentialsResponseBytes} bytes.");
+            }
             if (outcome.Kind != OutcomeKind.Response || !outcome.BodyOk)
             {
                 return (null, $"The OAuth2 token endpoint for {s.Name} could not be reached; check network access and the token URL.");

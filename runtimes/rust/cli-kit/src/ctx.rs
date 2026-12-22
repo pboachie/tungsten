@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use crate::host::Host;
-use crate::render::Style;
+use crate::render::{Style, printable};
 use crate::spec::CliSpec;
 
 /// Why a command stopped before or without a call.
@@ -56,9 +56,11 @@ impl<'a> Ctx<'a> {
             pretty: host.stdout_tty,
             out_style: Style {
                 on: color_ok && host.stdout_tty,
+                terminal: host.stdout_tty,
             },
             err_style: Style {
                 on: color_ok && host.stderr_tty,
+                terminal: host.stderr_tty,
             },
             dotted: Vec::new(),
             stdin_tty: host.stdin_tty,
@@ -72,8 +74,8 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn disable_color(&mut self) {
-        self.out_style = Style { on: false };
-        self.err_style = Style { on: false };
+        self.out_style.on = false;
+        self.err_style.on = false;
     }
 
     /// A line on standard output. A closed pipe is not an error of the
@@ -91,6 +93,17 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn err(&mut self, text: &str) {
         let _ = writeln!(self.stderr, "{text}");
+    }
+
+    /// Plain text (without color) on standard output that may hold text of a
+    /// server, a file or the command line: control characters are escaped.
+    pub(crate) fn out_text(&mut self, text: &str) {
+        self.out(&printable(text));
+    }
+
+    /// [`Ctx::out_text`] on standard error.
+    pub(crate) fn err_text(&mut self, text: &str) {
+        self.err(&printable(text));
     }
 
     pub(crate) fn finish(&mut self) {

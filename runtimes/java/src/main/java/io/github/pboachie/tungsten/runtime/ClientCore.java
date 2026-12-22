@@ -366,7 +366,11 @@ public final class ClientCore {
         return response;
     }
 
-    /** Sends a request whose stored OAuth2 token was rejected (401) once more, refreshed. */
+    /**
+     * Sends a request whose stored OAuth2 token was rejected (401) once more, refreshed. A refresh
+     * that the caller or the call deadline stopped says nothing about an earlier attempt whose
+     * outcome is unknown.
+     */
     private Result.Ok<Object> resendRejected(Prepared p, TungstenException rejected, CallOptions opts) {
         String scheme = p.oauth;
         p.oauth = null;
@@ -376,7 +380,7 @@ public final class ClientCore {
         }
         String token = authResolver.refreshAfterRejection(scheme, current.substring("Bearer ".length()));
         if (token == null) {
-            throw rejected;
+            throw p.lost != null && (Thread.currentThread().isInterrupted() || Deadline.expired()) ? p.lost : rejected;
         }
         p.headers.set("Authorization", "Bearer " + token, true);
         p.secrets.add(token);
@@ -434,6 +438,8 @@ public final class ClientCore {
         List<String> hiddenQuery;
         List<String> secrets;
         String oauth;
+        /** The last failure of a mutation that left its outcome unknown, kept across a resend. */
+        TungstenException lost;
     }
 
     TungstenException validation(OperationDescriptor op, List<Object> path, Object value, boolean present,
@@ -1379,6 +1385,9 @@ public final class ClientCore {
             attempts++;
             // No attempt starts once the deadline has passed; a mutation already sent keeps its outcome.
             if (Deadline.expired()) {
+                if (p.lost != null) {
+                    throw p.lost;
+                }
                 if (previousMutation != null) {
                     throw previousMutation;
                 }
@@ -1414,6 +1423,9 @@ public final class ClientCore {
                 outcome = Transport.attempt(http, new Transport.Request(target, method, hs, body, attemptTimeout, stream, idle, cap, deadline));
             }
             p.finalUrl = target;
+            if (outcome.kind == Transport.Kind.RESPONSE && outcome.status == 401) {
+                authResolver.dropRejectedToken(hs);
+            }
             Classify.Context cctx = new Classify.Context(identity, api, op, p.key, p.hasKey, p.keyHeader, attempts, check);
             TungstenException failure;
             try {
@@ -1423,9 +1435,17 @@ public final class ClientCore {
             }
             Diagnostic d = failure.diagnostic().scrubbed(p.secrets);
             TungstenException done = new TungstenException(d, failure.partial(), failure.hasPartial());
-            if (mutation && (previousMutation == null || previousMutation.diagnostic().category() != Category.OUTCOME_UNKNOWN
-                    || d.category() == Category.OUTCOME_UNKNOWN)) {
+            if (mutation) {
                 previousMutation = done;
+                if (d.category() == Category.OUTCOME_UNKNOWN) {
+                    p.lost = done;
+                }
+            }
+            // An attempt that was not sent, or a retry that never started, says nothing about an
+            // earlier attempt whose outcome is unknown.
+            TungstenException interrupted = p.lost != null ? p.lost : done;
+            if (d.httpStatus() == null) {
+                done = interrupted;
             }
             if (attempts > policy.max() || !retryableCategory(d.category())) {
                 throw done;
@@ -1456,10 +1476,10 @@ public final class ClientCore {
             onRetry(rctx, d);
             // A retry that could not start before the deadline is not waited for.
             if (deadline != null && Deadline.remainingNanos() <= delayMs * 1e6) {
-                throw done;
+                throw interrupted;
             }
             if (!sleep(delayMs)) {
-                throw done;
+                throw interrupted;
             }
         }
     }

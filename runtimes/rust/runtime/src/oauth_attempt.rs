@@ -106,6 +106,9 @@ pub(crate) struct AuthorizationState {
     pub attempts: HashMap<String, PendingAuthorization>,
     pub generations: HashMap<String, u64>,
     pub token_epochs: HashMap<String, u64>,
+    /// Completed logins and refreshes; both also move the token epoch.
+    pub logins: HashMap<String, u64>,
+    pub refreshes: HashMap<String, u64>,
     pub logging_out: HashMap<String, usize>,
 }
 
@@ -115,6 +118,9 @@ impl AuthorizationState {
     }
     pub fn token_epoch(&self, scheme: &str) -> u64 {
         *self.token_epochs.get(scheme).unwrap_or(&0)
+    }
+    pub fn completed(counts: &HashMap<String, u64>, scheme: &str) -> u64 {
+        *counts.get(scheme).unwrap_or(&0)
     }
     /// Called only inside the store's final atomic mutation predicate.
     pub fn mutate_token(&mut self, scheme: &str) -> Option<u64> {

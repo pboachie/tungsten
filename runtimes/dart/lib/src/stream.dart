@@ -224,9 +224,9 @@ final class EventStream<T> extends Stream<Result<StreamEvent<T>>> {
       if (_stopped) return null;
       var o = _open;
       if (o == null) {
-        final (err, opened) =
-            await _opening(core._openStream(op, _args, _options, null, null)) ??
-                (null, null);
+        final (err, opened) = await _opening(
+                core._openStream(op, _args, _options, null, null, null)) ??
+            (null, null);
         if (_stopped) {
           opened?.body.close();
           return null;
@@ -278,14 +278,17 @@ final class EventStream<T> extends Stream<Result<StreamEvent<T>>> {
         if (why == 'early_end' && o.reconnects == 0) return null;
         return core._interrupted(op, o, why).cast<StreamEvent<T>>();
       }
+      // The server accepted the mutation, so a reconnect that is never sent
+      // leaves its outcome unknown.
+      final cut = op.isMutation ? core._interrupted(op, o, why) : null;
       o.body.close();
       final server = o.lastRetry ?? _defaultReconnectMs;
       final ceiling = math.min(server, core.reconnectMaxMs).toDouble();
       await _pause(ceiling - core._random() * 0.25 * ceiling);
       if (_stopped) return null;
-      final (err, fresh) =
-          await _opening(core._openStream(op, _args, _options, o.lastId, o)) ??
-              (null, null);
+      final (err, fresh) = await _opening(
+              core._openStream(op, _args, _options, o.lastId, o, cut)) ??
+          (null, null);
       if (_stopped) {
         fresh?.body.close();
         return null;
@@ -505,13 +508,15 @@ extension _Streams on ClientCore {
 
   /// Sends the stream's request (with `Last-Event-ID` [resumeFrom] on a
   /// reconnect): the open connection, or why there is none. A reconnect
-  /// carries the state of [previous] over.
+  /// carries the state of [previous] over; [cut] is how the stream of a
+  /// mutation ended, returned when the reconnect is never sent.
   Future<(Err<Object?>?, _StreamOpen?)> _openStream(
     OperationDescriptor op,
     Map<String, Object?> args,
     CallOptions opts,
     String? resumeFrom,
     _StreamOpen? previous,
+    Err<Object?>? cut,
   ) async {
     final headers = <String, String>{};
     var accept = '';
@@ -540,8 +545,9 @@ extension _Streams on ClientCore {
     try {
       p = await _prepare(op, flagged, streamOpts, _Purpose.call, null, null);
     } on _Stop catch (s) {
-      return (s.err, null);
+      return (cut ?? s.err, null);
     }
+    p.lost = cut;
     final (result, streamed) = await _sendWith(p, streamOpts, true);
     if (streamed == null) {
       final answer = result!;

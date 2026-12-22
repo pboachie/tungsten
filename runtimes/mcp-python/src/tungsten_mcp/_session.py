@@ -15,13 +15,16 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import inspect
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
+import anyio.lowlevel
 from tungsten_runtime import AsyncClientCore, Ok, StreamEvent
 
 from ._catalog import PROGRESSIVE_TOOLS, TOOL_META_KEY, Catalog, CatalogTool, verifies
@@ -80,6 +83,34 @@ class _Outcome:
     has_partial: bool = False
 
 
+_LOG = logging.getLogger("tungsten_mcp")
+
+
+def _log_cancelled(diagnostic: Mapping[str, Any]) -> None:
+    """The ``on_diagnostic`` of a client that has none: one line, on standard
+    error unless logging is configured, for each cancelled call that changed
+    something or may have, without any value of the call or its answer."""
+    if "The call was cancelled" in str(diagnostic.get("remediation")) and (
+        diagnostic.get("category") in ("OUTCOME_UNKNOWN", "UNEXPECTED_RESPONSE")
+    ):
+        effect = "may have taken" if diagnostic["category"] == "OUTCOME_UNKNOWN" else "took"
+        _LOG.warning(
+            "cancelled call of %s: it %s effect; check the current state before repeating it",
+            diagnostic.get("operation"),
+            effect,
+        )
+
+
+def _may_have_applied(outcome: _Outcome) -> bool:
+    """Whether a mutation with this outcome took effect, or may have."""
+    if outcome.ok or outcome.error is None:
+        return outcome.ok
+    category, status = outcome.error.get("category"), outcome.error.get("http_status")
+    if category == "OUTCOME_UNKNOWN" or "completed before it: " in str(outcome.error.get("remediation")):
+        return True
+    return status is not None and (category == "UNEXPECTED_RESPONSE" or 200 <= status <= 299)
+
+
 def _decode_base64(text: str) -> bytes | None:
     """The bytes of base64 (standard, padded) or base64url (unpadded) text, or
     None when ``text`` is neither."""
@@ -133,6 +164,8 @@ class Session:
             return
         if isinstance(core, AsyncClientCore):
             self._core = core
+            if core.options.on_diagnostic is None:
+                core.options.on_diagnostic = _log_cancelled
         else:
             self._core_error = "create_core did not return an AsyncClientCore"
 
@@ -158,7 +191,7 @@ class Session:
             )
         parsed = {} if arguments is None else arguments
         if isinstance(parsed, str):
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 parsed = json.loads(parsed)
         if not isinstance(parsed, Mapping):
             return self._failure(
@@ -182,7 +215,7 @@ class Session:
                     "UNEXPECTED_RESPONSE",
                     remediation=(
                         f"The MCP server failed while handling {clip(name)} ({error}). This is a bug in "
-                        "tungsten-mcp; report it. If the call may have been sent, check its effect before "
+                        "tungsten-runtime-mcp; report it. If the call may have been sent, check its effect before "
                         "repeating it."
                     ),
                 ),
@@ -392,7 +425,7 @@ class Session:
         args: Any = {} if raw is None else raw
         if isinstance(args, str):
             # Not JSON: the runtime reports the non-object arguments.
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 args = json.loads(args)
         if not isinstance(args, Mapping):
             return _Prepared(tool, args)
@@ -501,7 +534,41 @@ class Session:
             )
         return ("operation", op)
 
+    async def _report(self, tool: CatalogTool, known: bool) -> None:
+        """Tell ``on_diagnostic`` that a cancelled call of ``tool`` took effect
+        (``known``) or may have, without any value of the call or its answer."""
+        observer = self._core.options.on_diagnostic if self._core is not None else None
+        if observer is None:
+            return
+        error = envelope(
+            tool.target,
+            "UNEXPECTED_RESPONSE" if known else "OUTCOME_UNKNOWN",
+            retryable="never",
+            remediation=(
+                f"{tool.target} {'took' if known else 'may have taken'} effect. Do not repeat it; check the current "
+                "state first. The call was cancelled: its caller got no result and no partial."
+            ),
+        )
+        with contextlib.suppress(Exception):  # a failing observer never changes the call
+            told: Any = observer(error)  # type: ignore[arg-type,func-returns-value]
+            if inspect.isawaitable(told):
+                with anyio.move_on_after(1, shield=True):
+                    await told
+
     async def _execute(self, prepared: _Prepared) -> _Outcome:
+        """Run a call. The client gets no result for a cancelled one: the
+        client runtime reports what one it was still running changed, and one
+        that had just ended is reported here."""
+        outcome = await self._run(prepared)
+        if prepared.tool.safety != "read_only" and _may_have_applied(outcome):
+            try:
+                await anyio.lowlevel.checkpoint_if_cancelled()
+            except anyio.get_cancelled_exc_class():
+                await self._report(prepared.tool, outcome.ok)
+                raise
+        return outcome
+
+    async def _run(self, prepared: _Prepared) -> _Outcome:
         if prepared.invalid is not None:
             return _Outcome(ok=False, error=prepared.invalid)
         target = self._resolve(prepared.tool)
@@ -580,6 +647,10 @@ class Session:
             if scope.cancelled_caught:
                 return exceeded(f"at most {max_ms} ms to collect the events")
             return _Outcome(ok=True, value={"events": events})
+        except anyio.get_cancelled_exc_class():
+            if tool.safety != "read_only" and stream.opened:
+                await self._report(tool, True)
+            raise
         finally:
             stream.cancel()
             with anyio.CancelScope(shield=True):

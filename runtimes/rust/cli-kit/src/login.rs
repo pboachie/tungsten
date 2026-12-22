@@ -21,6 +21,7 @@ use clap::ArgMatches;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tungsten_runtime::{
     AuthConfig, AuthorizationUrlParams, Category, ClientOptions, ConfigError, Credential,
     Diagnostic, Dispatch, ExchangeCodeParams, IssuerDefense, Retryable, Status, Trace,
@@ -30,13 +31,20 @@ use tungsten_runtime::{
 use crate::config::{self, Settings};
 use crate::ctx::{Ctx, Fail};
 use crate::exit;
-use crate::render::json_doc;
+use crate::render::{json_doc, printable, printable_line};
 use crate::session::{
-    self, CodeScheme, DEFAULT_ACCOUNT, Entry, Index, Partition, SessionStore, StoreKind,
+    self, CodeScheme, DEFAULT_ACCOUNT, Entry, Index, LOCK_WAIT, LockFile, Partition, SessionStore,
+    StoreKind,
 };
 
 /// The bytes of a callback request head the listener reads.
 const MAX_REQUEST_BYTES: usize = 16_384;
+
+/// How long one connection to the callback listener may take to send it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connections the callback listener serves at once.
+const MAX_CONNECTIONS: usize = 64;
 
 /// An `AUTH_FAILED` envelope for a session failure outside the SDK (exit 7).
 pub(crate) fn auth_fail(ctx: &mut Ctx<'_>, operation: &str, remediation: &str) -> u8 {
@@ -56,7 +64,7 @@ pub(crate) fn auth_fail(ctx: &mut Ctx<'_>, operation: &str, remediation: &str) -
         request_id: None,
         trace: Trace { attempts: 0 },
     };
-    let line = format!("{}: {remediation}", ctx.err_style.red("error"));
+    let line = format!("{}: {}", ctx.err_style.red("error"), printable(remediation));
     ctx.err(&line);
     if ctx.json {
         let doc = serde_json::to_value(&d).unwrap_or(Value::Null);
@@ -155,7 +163,7 @@ pub(crate) fn attach(
     let index = match Index::load(&dir) {
         Ok(i) => i,
         Err(e) => {
-            ctx.err(&format!("warning: stored sessions are not used: {e}"));
+            ctx.err_text(&format!("warning: stored sessions are not used: {e}"));
             return Ok(None);
         }
     };
@@ -191,26 +199,26 @@ pub(crate) fn attach(
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) => {
-                ctx.err(&format!(
+                ctx.err_text(&format!(
                     "warning: the session of account `{account}` ({}) is not used: {e}",
                     scheme.name
                 ));
                 continue;
             }
         };
-        match store.bind(entry.partition.clone(), vault, true) {
+        match store.bind(entry.partition.clone(), entry.store, vault, true) {
             Ok(true) => {
                 any = true;
                 if let Some(Credential::Parts(parts)) = options.auth.get_mut(&scheme.name) {
                     parts.insert("flow".into(), "authorizationCode".into());
                 }
             }
-            Ok(false) => ctx.err(&format!(
+            Ok(false) => ctx.err_text(&format!(
                 "warning: the {} store holds no tokens for account `{account}` ({}): it may be locked or the session was removed; run {relogin}",
                 entry.store.name(),
                 scheme.name
             )),
-            Err(e) => ctx.err(&format!(
+            Err(e) => ctx.err_text(&format!(
                 "warning: the session of account `{account}` ({}) cannot be read: {e}; run {relogin}",
                 scheme.name
             )),
@@ -239,8 +247,7 @@ pub(crate) async fn refresh_due<D: Dispatch>(client: &D, store: &SessionStore) {
         return;
     };
     for (scheme, id) in store.due(session::now_ms(), REFRESH_SKEW_MS) {
-        let Some(_claim) = session::RefreshLock::acquire(&dir, &id, Duration::from_secs(10)).await
-        else {
+        let Some(_claim) = LockFile::refresh(&dir, &id, Duration::from_secs(10)).await else {
             continue;
         };
         if store.reload(&scheme).is_err() {
@@ -327,40 +334,123 @@ fn open_browser(url: &str) -> bool {
         .is_ok()
 }
 
-/// Wait for the request on `path`; other requests (a favicon) get 404.
-async fn accept_callback(listener: &TcpListener, path: &str) -> (String, TcpStream) {
+/// The decoded value of query parameter `name` of a URL or request target.
+fn query_param(target: &str, name: &str) -> Option<String> {
+    let (_, query) = target.split_once('?')?;
+    let value = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?;
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// What one connection to the callback listener brought.
+enum Arrived {
+    /// The callback of this login, still to be answered.
+    Callback(String, TcpStream),
+    /// An error response that names no login.
+    Refusal(String),
+    /// Anything else; it was answered.
+    Other,
+}
+
+/// The request target of a complete `GET` head.
+async fn request_target(stream: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 2048];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut buf).await.ok().filter(|n| *n > 0)?;
+        head.extend_from_slice(&buf[..n]);
+        if head.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+    }
+    let line = String::from_utf8_lossy(&head);
+    let target = line.lines().next()?.strip_prefix("GET ")?;
+    Some(target.split(' ').next()?.to_string())
+}
+
+async fn serve_callback(mut stream: TcpStream, path: &str, state: &str) -> Arrived {
+    let target = request_target(&mut stream).await;
+    let Some(target) = target.filter(|t| t.split('?').next() == Some(path)) else {
+        let _ = respond(&mut stream, 404, "Not found.").await;
+        return Arrived::Other;
+    };
+    let given = query_param(&target, "state");
+    if given.as_deref() == Some(state) {
+        return Arrived::Callback(target, stream);
+    }
+    let _ = respond(
+        &mut stream,
+        400,
+        "This is not the sign-in the terminal waits for. Open the URL it shows.",
+    )
+    .await;
+    match query_param(&target, "error") {
+        Some(error) if given.is_none() => Arrived::Refusal(error),
+        _ => Arrived::Other,
+    }
+}
+
+/// Wait for the request on `path` that carries this login's `state`. Other
+/// requests are answered without ending the wait (404, or 400 for a callback
+/// of another sign-in), each connection on its own, so none delays the
+/// callback. `exchange_code` still checks the state itself. An error response
+/// without a state may be the provider's or anyone's: it is reported, and
+/// the wait goes on.
+async fn accept_callback(
+    ctx: &mut Ctx<'_>,
+    listener: &TcpListener,
+    path: &str,
+    state: &str,
+) -> (String, TcpStream) {
+    let mut connections = JoinSet::new();
+    let mut reported = false;
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let mut head = Vec::new();
-        let mut buf = [0u8; 2048];
-        let complete = loop {
-            match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break false,
-                Ok(Ok(n)) => {
-                    head.extend_from_slice(&buf[..n]);
-                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break true;
-                    }
-                    if head.len() > MAX_REQUEST_BYTES {
-                        break false;
-                    }
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let Ok((stream, _)) = accepted else {
+                    // Out of descriptors, for example: let some close.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let (path, state) = (path.to_string(), state.to_string());
+                connections.spawn(async move {
+                    tokio::time::timeout(REQUEST_TIMEOUT, serve_callback(stream, &path, &state))
+                        .await
+                        .unwrap_or(Arrived::Other)
+                });
+            }
+            Some(served) = connections.join_next() => match served {
+                Ok(Arrived::Callback(target, stream)) => return (target, stream),
+                Ok(Arrived::Refusal(error)) if !reported => {
+                    reported = true;
+                    let error: String = error.chars().take(100).collect();
+                    ctx.err_text(&format!(
+                        "note: the browser returned the error `{}` without naming this sign-in; still waiting. Press Ctrl-C if you refused it.",
+                        printable_line(&error)
+                    ));
                 }
-            }
-        };
-        let line = String::from_utf8_lossy(&head);
-        let target = line
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET "))
-            .and_then(|l| l.split(' ').next())
-            .map(str::to_string);
-        match target {
-            Some(t) if complete && t.split('?').next() == Some(path) => return (t, stream),
-            _ => {
-                let _ = respond(&mut stream, 404, "Not found.").await;
-            }
+                _ => {}
+            },
         }
     }
 }
@@ -388,7 +478,6 @@ struct Prepared {
     vault: Arc<dyn session::Vault>,
     dir: std::path::PathBuf,
     auth: AuthConfig,
-    index: Index,
 }
 
 fn prepare(
@@ -428,7 +517,7 @@ fn prepare(
         settings,
     );
     for w in warnings {
-        ctx.err(&w);
+        ctx.err_text(&w);
     }
     let client = client_id(&auth, &scheme.name).ok_or_else(|| {
         let slot = found
@@ -487,7 +576,6 @@ fn prepare(
         vault,
         dir,
         auth,
-        index,
     })
 }
 
@@ -520,7 +608,6 @@ where
         vault,
         dir,
         mut auth,
-        mut index,
     } = prepared;
     let configured =
         session::scheme_setting(ctx.spec, &ctx.env, &settings, &scheme.name, "REDIRECT_URI");
@@ -550,9 +637,10 @@ where
         parts.insert("flow".into(), "authorizationCode".into());
         parts.insert("redirectUri".into(), redirect.clone());
     }
-    let sessions = Arc::new(SessionStore::new(Some(dir.clone())));
+    // Without the index: this session is recorded below.
+    let sessions = Arc::new(SessionStore::new(None));
     sessions
-        .bind(partition.clone(), Arc::clone(&vault), false)
+        .bind(partition.clone(), store, Arc::clone(&vault), false)
         .map_err(Fail::Internal)?;
     let mut options = base;
     options.auth = auth;
@@ -587,7 +675,7 @@ where
         wait = wait.min(d);
     }
     let bin = ctx.spec.bin.clone();
-    ctx.err(&format!(
+    ctx.err_text(&format!(
         "Sign in as account `{}` ({}) in the browser:\n\n  {}\n\nWaiting up to {} s for the browser to return to {redirect}; press Ctrl-C to cancel.",
         partition.account,
         scheme.name,
@@ -597,9 +685,9 @@ where
     if !flag(m, "no-browser") && !open_browser(&attempt.url) {
         ctx.err("The browser could not be opened; open the URL above yourself.");
     }
-    let (target, mut stream) = match tokio::time::timeout(wait, accept_callback(&listener, &path))
-        .await
-    {
+    let state = query_param(&attempt.url, "state").unwrap_or_default();
+    let callback = accept_callback(ctx, &listener, &path, &state);
+    let (target, mut stream) = match tokio::time::timeout(wait, callback).await {
         Ok(got) => got,
         Err(_) => {
             let _ = flow.cancel_authorization(&attempt.attempt_handle, &binding);
@@ -642,24 +730,57 @@ where
             return Ok(auth_fail(ctx, OP, &e.diagnostic.remediation));
         }
     };
-    index.upsert(Entry {
+    let entry = Entry {
         partition: partition.clone(),
         store,
         created_at: session::now_ms(),
         expires_at: info.expires_at,
         refreshable: info.refreshable,
         granted_scope: info.scope.clone(),
+    };
+    let recorded = Index::update(&dir, LOCK_WAIT, |index| {
+        // A logout in another process may have removed the tokens since.
+        if vault.read(&partition.id())?.is_none() {
+            return Err("its tokens were removed meanwhile, by a logout for example".to_string());
+        }
+        index.set_active(&settings.profile, &scheme.name, &partition.account);
+        Ok(index.upsert(entry))
     });
-    index.set_active(&settings.profile, &scheme.name, &partition.account);
-    if let Err(e) = index.save(&dir) {
-        let _ = vault.remove(&partition.id());
-        return Ok(auth_fail(
-            ctx,
-            OP,
-            &format!(
-                "signed in, but the session could not be recorded, so its tokens were discarded: {e}"
-            ),
-        ));
+    match recorded {
+        Err(e) => {
+            let tokens = match vault.remove(&partition.id()) {
+                Ok(()) => format!("so its tokens were discarded: {e}"),
+                Err(left) => format!(
+                    "{e}; its tokens could not be removed from the {} store either ({left}): remove item {} there, or revoke them at the provider",
+                    store.name(),
+                    partition.id()
+                ),
+            };
+            return Ok(auth_fail(
+                ctx,
+                OP,
+                &format!("signed in, but the session could not be recorded, {tokens}"),
+            ));
+        }
+        // The same session signed in to another store before: its tokens there
+        // are replaced, and stay recorded when they cannot be removed.
+        Ok(others) if !others.is_empty() => {
+            let kept = match forget(ctx, &dir, others) {
+                Ok(done) => done.into_iter().find_map(|(e, r)| r.err().map(|r| (e, r))),
+                Err(e) => {
+                    ctx.err_text(&format!("warning: {e}"));
+                    None
+                }
+            };
+            if let Some((old, e)) = kept {
+                ctx.err_text(&format!(
+                    "warning: the earlier session of account `{}` is still in the {} store: {e}; remove it with `{bin} auth logout`",
+                    old.partition.account,
+                    old.store.name()
+                ));
+            }
+        }
+        Ok(_) => {}
     }
     if ctx.json {
         let doc = json!({
@@ -674,7 +795,7 @@ where
         let out = json_doc(&doc, ctx.pretty);
         ctx.out(&out);
     } else {
-        ctx.out(&format!(
+        ctx.out_text(&format!(
             "Signed in as account `{}` ({}) for {}; tokens are kept in the {} store.",
             partition.account,
             scheme.name,
@@ -701,7 +822,7 @@ pub(crate) fn listed(
     let index = Index::load(&dir)?;
     let origin = base_origin(settings, &api.servers);
     let named = ss.account.as_ref().map(|(a, _)| a.as_str());
-    let mut selected: Vec<Partition> = Vec::new();
+    let mut selected: Vec<Entry> = Vec::new();
     if ss.store.0 != StoreKind::Ephemeral
         && let Some(origin) = &origin
     {
@@ -726,14 +847,14 @@ pub(crate) fn listed(
                 scopes: Vec::new(),
             };
             if let Some(e) = index.find(&wanted) {
-                selected.push(e.partition.clone());
+                selected.push(e.clone());
             }
         }
     }
     let rows = index
         .entries
         .iter()
-        .map(|e| (e.clone(), selected.contains(&e.partition)))
+        .map(|e| (e.clone(), selected.contains(e)))
         .collect();
     Ok((rows, ss))
 }
@@ -807,20 +928,23 @@ where
             "there is no home directory, so no session is stored",
         ));
     };
-    let mut index = Index::load(&dir).map_err(Fail::Usage)?;
     let origin = base_origin(&settings, &api.servers);
-    let mut switched = Vec::new();
-    for scheme in picked {
-        let has = index.entries.iter().any(|e| {
-            e.partition.scheme == scheme.name
-                && e.partition.account == account
-                && Some(&e.partition.origin) == origin.as_ref()
-        });
-        if has {
-            index.set_active(&settings.profile, &scheme.name, &account);
-            switched.push(scheme.name.clone());
+    let switched = Index::update(&dir, LOCK_WAIT, |index| {
+        let mut switched = Vec::new();
+        for scheme in picked {
+            let has = index.entries.iter().any(|e| {
+                e.partition.scheme == scheme.name
+                    && e.partition.account == account
+                    && Some(&e.partition.origin) == origin.as_ref()
+            });
+            if has {
+                index.set_active(&settings.profile, &scheme.name, &account);
+                switched.push(scheme.name.clone());
+            }
         }
-    }
+        Ok(switched)
+    })
+    .map_err(Fail::Usage)?;
     if switched.is_empty() {
         let bin = ctx.spec.bin.clone();
         return Ok(auth_fail(
@@ -832,19 +956,67 @@ where
             ),
         ));
     }
-    index.save(&dir).map_err(Fail::Usage)?;
     if ctx.json {
         let doc = json!({ "profile": settings.profile, "account": account, "schemes": switched });
         let out = json_doc(&doc, ctx.pretty);
         ctx.out(&out);
     } else {
-        ctx.out(&format!(
+        ctx.out_text(&format!(
             "Profile `{}` now uses account `{account}` for {}.",
             settings.profile,
             switched.join(", ")
         ));
     }
     Ok(exit::OK)
+}
+
+/// An entry and whether its tokens were removed.
+type Forgotten = (Entry, Result<(), String>);
+
+/// Remove the tokens of `targets` from their stores, then their index
+/// entries. An entry whose tokens could not be removed stays recorded, so a
+/// later logout still finds them.
+fn forget(
+    ctx: &Ctx<'_>,
+    dir: &std::path::Path,
+    targets: Vec<Entry>,
+) -> Result<Vec<Forgotten>, String> {
+    let vault = |e: &Entry| session::vault(e.store, ctx.spec, Some(dir));
+    // Not under the index lock: a keychain may ask the user first.
+    let mut done: Vec<Forgotten> = targets
+        .into_iter()
+        .map(|e| {
+            let removed = vault(&e).and_then(|v| v.map_or(Ok(()), |v| v.remove(&e.partition.id())));
+            (e, removed)
+        })
+        .collect();
+    Index::update(dir, LOCK_WAIT, |index| {
+        for (entry, _) in done.iter().filter(|(_, r)| r.is_ok()) {
+            index.forget(entry);
+        }
+        Ok(())
+    })?;
+    // A refresh in another process may have written tokens between the two
+    // steps above. One that writes later finds no entry and takes its tokens
+    // back itself.
+    Index::update(dir, LOCK_WAIT, |index| {
+        for (entry, result) in done.iter_mut().filter(|(_, r)| r.is_ok()) {
+            if index.names(entry) {
+                continue;
+            }
+            let id = entry.partition.id();
+            let again = vault(entry).and_then(|v| match v {
+                Some(v) if v.read(&id)?.is_some() => v.remove(&id),
+                _ => Ok(()),
+            });
+            if again.is_err() {
+                index.upsert(entry.clone());
+                *result = again;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(done)
 }
 
 /// `auth logout`: remove the selected account's stored sessions (or every
@@ -872,9 +1044,10 @@ where
             "there is no home directory, so no session is stored",
         ));
     };
-    let mut index = Index::load(&dir).map_err(Fail::Usage)?;
+    let index = Index::load(&dir).map_err(Fail::Usage)?;
     let origin = base_origin(&settings, &api.servers);
-    let targets: Vec<Entry> = if flag(m, "all") {
+    let all = flag(m, "all");
+    let targets: Vec<Entry> = if all {
         index.entries.clone()
     } else {
         let schemes = session::code_schemes(&api.auth);
@@ -890,7 +1063,7 @@ where
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| {
-                    let accounts: Vec<&str> = index
+                    let mut accounts: Vec<&str> = index
                         .entries
                         .iter()
                         .filter(|e| {
@@ -899,6 +1072,9 @@ where
                         })
                         .map(|e| e.partition.account.as_str())
                         .collect();
+                    // One account can have several entries (another store, other scopes).
+                    accounts.sort_unstable();
+                    accounts.dedup();
                     match accounts.as_slice() {
                         [only] => (*only).to_string(),
                         _ => DEFAULT_ACCOUNT.to_string(),
@@ -920,10 +1096,8 @@ where
     };
     let mut removed = Vec::new();
     let mut failed = Vec::new();
-    for entry in targets {
+    for (entry, result) in forget(ctx, &dir, targets).map_err(Fail::Usage)? {
         let p = &entry.partition;
-        let result = session::vault(entry.store, ctx.spec, Some(&dir))
-            .and_then(|v| v.map_or(Ok(()), |v| v.remove(&p.id())));
         let row = json!({
             "scheme": p.scheme,
             "account": p.account,
@@ -931,15 +1105,18 @@ where
             "store": entry.store.name(),
         });
         match result {
-            Ok(()) => {
-                index.remove(p);
-                index.clear_active(&p.scheme, &p.account);
-                removed.push(row);
-            }
+            Ok(()) => removed.push(row),
             Err(e) => failed.push((row, e)),
         }
     }
-    index.save(&dir).map_err(Fail::Usage)?;
+    // Tokens without an entry, from a login that was interrupted. Only the
+    // file store can be searched for them.
+    let (swept, unswept) = if all {
+        Index::update(&dir, LOCK_WAIT, |index| Ok(session::sweep(&dir, index)))
+            .map_err(Fail::Usage)?
+    } else {
+        (0, Vec::new())
+    };
     let revocation = "not_performed";
     if ctx.json {
         let doc = json!({
@@ -951,13 +1128,14 @@ where
                 }
                 r
             }).collect::<Vec<_>>(),
+            "unrecorded_files": { "removed": swept, "failed": unswept },
             "remote_revocation": revocation,
         });
         let out = json_doc(&doc, ctx.pretty);
         ctx.out(&out);
     } else {
         for r in &removed {
-            ctx.out(&format!(
+            ctx.out_text(&format!(
                 "Logged out account `{}` ({}) for {}; its tokens were removed from the {} store.",
                 r["account"].as_str().unwrap_or(""),
                 r["scheme"].as_str().unwrap_or(""),
@@ -965,15 +1143,33 @@ where
                 r["store"].as_str().unwrap_or("")
             ));
         }
-        if removed.is_empty() && failed.is_empty() {
+        if swept > 0 {
+            ctx.out_text(&format!(
+                "Removed {swept} stored session files that the index did not name."
+            ));
+        }
+        if removed.is_empty() && failed.is_empty() && swept == 0 && unswept.is_empty() {
             ctx.out("No stored session matched; nothing was removed.");
         }
-        if !removed.is_empty() {
+        if !removed.is_empty() || swept > 0 {
             ctx.err("note: the tokens were not revoked at the provider (the API declares no revocation endpoint); revoke them there if they may have been exposed.");
         }
     }
-    if failed.is_empty() {
+    if failed.is_empty() && unswept.is_empty() {
         return Ok(exit::OK);
+    }
+    if ctx.json {
+        // The document above already reports the failures.
+        return Ok(exit::AUTH_MISSING);
+    }
+    if !unswept.is_empty() {
+        ctx.err_text(&format!(
+            "session files that the index does not name could not be removed: {}; delete them",
+            unswept.join("; ")
+        ));
+    }
+    if failed.is_empty() {
+        return Ok(exit::AUTH_MISSING);
     }
     let detail: Vec<String> = failed
         .iter()
@@ -985,10 +1181,6 @@ where
             )
         })
         .collect();
-    if ctx.json {
-        // The document above already reports the failures.
-        return Ok(exit::AUTH_MISSING);
-    }
     Ok(auth_fail(
         ctx,
         OP,

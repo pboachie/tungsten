@@ -135,6 +135,10 @@ export const EXPIRY_SKEW_MS = 30_000;
 
 const VERIFIER_BYTES = 32;
 
+/** How often one acquisition reads the store again because another call's
+ * refresh committed first. */
+const MAX_REREADS = 8;
+
 /** The S256 code challenge of `verifier`: base64url(SHA-256(ASCII(verifier))). */
 export async function pkceChallenge(verifier: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", utf8(verifier) as Uint8Array<ArrayBuffer>);
@@ -192,6 +196,17 @@ interface CodeClient {
   redirectUri: string | undefined;
 }
 
+/** The login one acquisition began with, and what bounds its reads. */
+interface Acquisition {
+  generation: number;
+  logins: number;
+  refreshes: number;
+  until: number;
+  rereads: number;
+}
+
+const sessionChanged = () => new TokenError("OAuth session changed; authorize again.");
+
 export interface OAuthDeps {
   api: ApiDescriptor;
   options: ClientOptions;
@@ -215,6 +230,9 @@ export class OAuthSession {
   readonly #attempts = new Map<string, PendingAuthorization>();
   readonly #generations = new Map<string, number>();
   readonly #tokenEpochs = new Map<string, number>();
+  /** Completed logins and refreshes; both also move the token epoch. */
+  readonly #logins = new Map<string, number>();
+  readonly #refreshes = new Map<string, number>();
   readonly #loggingOut = new Map<string, number>();
 
   constructor(deps: OAuthDeps) {
@@ -408,6 +426,7 @@ export class OAuthSession {
       if (!this.#current(record) || !await this.store.setIfCurrent!(scheme, stored, () => {
         if (!this.#current(record)) return false;
         this.#mutatedToken(scheme);
+        this.#logins.set(scheme, (this.#logins.get(scheme) ?? 0) + 1);
         committedEpoch = this.#tokenEpoch(scheme);
         return true;
       })) return refuse();
@@ -486,11 +505,10 @@ export class OAuthSession {
   /** Refresh the stored token of `scheme` now (single flight). */
   async refresh(scheme: string): Promise<OAuthResult<TokenInfo>> {
     const operation = `oauth.${scheme}.refresh`;
-    const generation = this.#generation(scheme);
+    const acquisition = this.#acquisition(scheme);
     try {
-      await this.token(scheme, true);
-      const stored = await this.#read(scheme);
-      if (this.#generation(scheme) !== generation) throw new TokenError("OAuth session changed; authorize again.");
+      await this.token(scheme, true, acquisition);
+      const { stored } = await this.#read(scheme, acquisition);
       if (!stored) return this.#failure(operation, `No token is stored for ${scheme}.`);
       return { ok: true, value: info(scheme, stored) };
     } catch (error) {
@@ -501,60 +519,81 @@ export class OAuthSession {
   /** The access token to send: the stored one, refreshed first when it
    * expires within {@link EXPIRY_SKEW_MS} (or `force`). Throws a
    * {@link TokenError} whose text is shown in the AUTH_FAILED envelope. */
-  async token(scheme: string, force = false): Promise<string> {
-    const generation = this.#generation(scheme);
-    const tokenEpoch = this.#tokenEpoch(scheme);
-    const stored = await this.#read(scheme);
-    if (generation !== this.#generation(scheme) || tokenEpoch !== this.#tokenEpoch(scheme)) throw new TokenError("OAuth session changed; authorize again.");
-    if (!stored) {
-      throw new TokenError(
-        `No OAuth2 token is stored for ${scheme}; begin with authorizationUrl(), then call exchangeCode() with its attempt handle, full callback URL and session binding, or put a token in ClientOptions.tokenStore.`,
-      );
-    }
-    const fresh = stored.expiresAt === undefined || stored.expiresAt > this.#deps.now() + EXPIRY_SKEW_MS;
-    if (fresh && !force) return stored.accessToken;
-    const flightKey = `${generation}:${tokenEpoch}:${scheme}`;
-    const running = this.#inflight.get(flightKey);
-    if (running) return running;
-    if (this.#inflight.size >= MAX_AUTHORIZATION_ATTEMPTS) throw new TokenError("OAuth refresh capacity is exhausted; wait for an owned refresh to settle.");
-    const flight = this.#refreshStored(scheme, stored, force, generation, tokenEpoch);
-    this.#inflight.set(flightKey, flight);
-    try {
-      return await flight;
-    } finally {
-      this.#inflight.delete(flightKey);
+  async token(scheme: string, force = false, acquisition: Acquisition = this.#acquisition(scheme)): Promise<string> {
+    for (;;) {
+      const { stored, tokenEpoch } = await this.#read(scheme, acquisition);
+      if (!stored) {
+        throw new TokenError(
+          `No OAuth2 token is stored for ${scheme}; begin with authorizationUrl(), then call exchangeCode() with its attempt handle, full callback URL and session binding, or put a token in ClientOptions.tokenStore.`,
+        );
+      }
+      // A refresh another call completed meanwhile serves this one too.
+      if (acquisition.refreshes !== (this.#refreshes.get(scheme) ?? 0)) return stored.accessToken;
+      const fresh = stored.expiresAt === undefined || stored.expiresAt > this.#deps.now() + EXPIRY_SKEW_MS;
+      if (fresh && !force) return stored.accessToken;
+      const flightKey = `${acquisition.generation}:${tokenEpoch}:${scheme}`;
+      let flight = this.#inflight.get(flightKey);
+      if (!flight) {
+        if (this.#inflight.size >= MAX_AUTHORIZATION_ATTEMPTS) throw new TokenError("OAuth refresh capacity is exhausted; wait for an owned refresh to settle.");
+        flight = this.#refreshStored(scheme, stored, force, acquisition.generation, tokenEpoch).finally(() => this.#inflight.delete(flightKey));
+        this.#inflight.set(flightKey, flight);
+      }
+      const token = await flight;
+      if (this.#sameLogin(scheme, acquisition) && this.#tokenEpoch(scheme) === tokenEpoch + 1) return token;
+      this.#reread(scheme, acquisition);
     }
   }
 
   /** Force a refresh after a 401, when the stored token has a refresh
    * token. Returns the new access token, or null when nothing changed. */
   async refreshAfterRejection(scheme: string, rejected: string): Promise<string | null> {
-    let stored: StoredToken | undefined;
-    const generation = this.#generation(scheme);
-    const tokenEpoch = this.#tokenEpoch(scheme);
-    try { stored = await this.#read(scheme); } catch { return null; }
-    if (generation !== this.#generation(scheme) || tokenEpoch !== this.#tokenEpoch(scheme)) return null;
-    if (!stored) return null;
-    // Another call already replaced the rejected token.
-    if (stored.accessToken !== rejected) return stored.accessToken;
-    if (stored.refreshToken === undefined) return null;
+    const acquisition = this.#acquisition(scheme);
     try {
-      return await this.token(scheme, true);
+      const { stored } = await this.#read(scheme, acquisition);
+      if (!stored) return null;
+      // Another call already replaced the rejected token.
+      if (stored.accessToken !== rejected) return stored.accessToken;
+      if (stored.refreshToken === undefined) return null;
+      return await this.token(scheme, true, acquisition);
     } catch {
       return null;
     }
   }
 
-  async #read(scheme: string): Promise<StoredToken | undefined> {
-    const generation = this.#generation(scheme);
-    const tokenEpoch = this.#tokenEpoch(scheme);
-    try {
-      if (this.#loggingOut.has(scheme)) throw new Error();
-      const stored = await this.store.get(scheme);
-      if (this.#loggingOut.has(scheme) || generation !== this.#generation(scheme) || tokenEpoch !== this.#tokenEpoch(scheme)) throw new Error();
-      return isRecord(stored) && typeof stored.accessToken === "string" && stored.accessToken !== "" ? stored : undefined;
-    } catch {
-      throw new TokenError(`The token store failed while reading the token for ${scheme}.`);
+  #acquisition(scheme: string): Acquisition {
+    return {
+      generation: this.#generation(scheme), logins: this.#logins.get(scheme) ?? 0, refreshes: this.#refreshes.get(scheme) ?? 0,
+      until: this.#monotonic() + this.#deps.timeoutMs(), rereads: 0,
+    };
+  }
+
+  /** Whether only refreshes moved the session since the acquisition began. */
+  #sameLogin(scheme: string, acquisition: Acquisition): boolean {
+    return !this.#loggingOut.has(scheme) && this.#generation(scheme) === acquisition.generation && (this.#logins.get(scheme) ?? 0) === acquisition.logins;
+  }
+
+  /** Admit one more read after another refresh replaced the token: none was
+   * handed out yet. A logout or a new login refuses. */
+  #reread(scheme: string, acquisition: Acquisition): void {
+    if (!this.#sameLogin(scheme, acquisition) || acquisition.rereads >= MAX_REREADS || this.#monotonic() >= acquisition.until) throw sessionChanged();
+    acquisition.rereads += 1;
+  }
+
+  /** The stored token and the epoch it belongs to. */
+  async #read(scheme: string, acquisition: Acquisition): Promise<{ stored: StoredToken | undefined; tokenEpoch: number }> {
+    for (;;) {
+      if (!this.#sameLogin(scheme, acquisition)) throw sessionChanged();
+      const tokenEpoch = this.#tokenEpoch(scheme);
+      let stored: StoredToken | undefined;
+      try {
+        stored = await this.store.get(scheme);
+      } catch {
+        throw new TokenError(`The token store failed while reading the token for ${scheme}.`);
+      }
+      if (this.#sameLogin(scheme, acquisition) && this.#tokenEpoch(scheme) === tokenEpoch) {
+        return { stored: isRecord(stored) && typeof stored.accessToken === "string" && stored.accessToken !== "" ? stored : undefined, tokenEpoch };
+      }
+      this.#reread(scheme, acquisition);
     }
   }
 
@@ -598,13 +637,13 @@ export class OAuthSession {
       throw error;
     }
     try {
-      if (this.#generation(scheme) !== generation || this.#tokenEpoch(scheme) !== tokenEpoch) throw new TokenError("OAuth session changed; authorize again.");
+      if (this.#generation(scheme) !== generation || this.#tokenEpoch(scheme) !== tokenEpoch) throw sessionChanged();
       if (!await this.store.setIfCurrent!(scheme, next, current => {
         if (this.#generation(scheme) !== generation || this.#loggingOut.has(scheme) || this.#tokenEpoch(scheme) !== tokenEpoch || current?.accessToken !== stored.accessToken || current?.refreshToken !== stored.refreshToken) return false;
         this.#mutatedToken(scheme);
         return true;
-      })) throw new TokenError("OAuth session changed; authorize again.");
-      if (this.#generation(scheme) !== generation || this.#tokenEpoch(scheme) !== tokenEpoch + 1) throw new TokenError("OAuth session changed; authorize again.");
+      })) throw sessionChanged();
+      this.#refreshes.set(scheme, (this.#refreshes.get(scheme) ?? 0) + 1);
     } catch {
       throw new TokenError(`The token store failed while saving the refreshed token for ${scheme}.`);
     }
@@ -649,7 +688,8 @@ export class OAuthSession {
       const error = new TokenError(
         `The OAuth2 token endpoint for ${scheme} answered HTTP ${outcome.status}${named}; check the code or refresh token, client credentials and redirect URI.`,
       );
-      error.rejected = outcome.status >= 400 && outcome.status < 500;
+      // A timeout or rate limit says nothing about the grant: the tokens stay.
+      error.rejected = outcome.status >= 400 && outcome.status < 500 && ![408, 425, 429].includes(outcome.status);
       throw error;
     }
     const access = getPath(decoded.value, "access_token");

@@ -469,16 +469,22 @@ def _iso_datetime(text: str) -> dt.datetime:
     return dt.datetime.fromisoformat(text)
 
 
+_MAX_U64 = 2**64 - 1
+
+
 def parse_retry_after(value: str | None, now: float) -> int | None:
-    """Retry-After in milliseconds (delta seconds or HTTP date), or None."""
+    """Retry-After in milliseconds (delta seconds or HTTP date), or None. Seconds
+    beyond an unsigned 64-bit integer are ignored; milliseconds saturate there."""
     if value is None:
         return None
     trimmed = value.strip()
     if _DIGITS.fullmatch(trimmed) is not None:
-        return int(trimmed) * 1000
+        digits = trimmed.lstrip("0") or "0"
+        seconds = int(digits) if len(digits) <= 20 else _MAX_U64 + 1
+        return min(seconds * 1000, _MAX_U64) if seconds <= _MAX_U64 else None
     try:
         when = parsedate_to_datetime(trimmed)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         try:
             when = _iso_datetime(trimmed)
         except ValueError:

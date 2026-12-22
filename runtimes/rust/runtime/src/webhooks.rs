@@ -116,8 +116,9 @@ pub struct VerifyWebhookOptions<'a> {
     /// Current Unix time in seconds; defaults to the system clock.
     pub now: Option<u64>,
     /// Replay tracking. The key is the event's string `id` when present,
-    /// otherwise `"<t>.<matched v1 signature>"`. The store owns bounds and
-    /// expiry (keep keys at least for the tolerance).
+    /// otherwise `"<t>.<SHA-256 of the body, lowercase hex>"`, which does not
+    /// depend on the signatures the delivery carries. The store owns bounds
+    /// and expiry (keep keys at least for the tolerance).
     pub claim: Option<WebhookClaim<'a>>,
 }
 
@@ -331,22 +332,20 @@ pub fn verify_webhook_with<T>(
         Ok(parsed) => parsed,
         Err(message) => return reject(WebhookRejection::SignatureMalformed, message),
     };
-    let mut matched = None;
+    let mut matched = false;
     for secret in &secrets {
         let mac = mac(secret, t, body);
         for signature in &signatures {
             // `verify_slice` compares in constant time.
-            if mac.clone().verify_slice(signature).is_ok() && matched.is_none() {
-                matched = Some(*signature);
-            }
+            matched |= mac.clone().verify_slice(signature).is_ok();
         }
     }
-    let Some(matched) = matched else {
+    if !matched {
         return reject(
             WebhookRejection::SignatureMismatch,
             "no signature matches a configured secret",
         );
-    };
+    }
     let timestamp: u64 = t.parse().expect("validated digits");
     let now = options.now.unwrap_or_else(|| {
         SystemTime::now()
@@ -383,7 +382,7 @@ pub fn verify_webhook_with<T>(
     if let Some(claim) = options.claim {
         let key = id
             .clone()
-            .unwrap_or_else(|| format!("{t}.{}", to_hex(&matched)));
+            .unwrap_or_else(|| format!("{t}.{}", crate::util::sha256_hex(body)));
         if !claim(&key) {
             return reject(
                 WebhookRejection::Duplicate,

@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // goType is one Go type the SDK declares: a named IR type, or an inline
@@ -223,6 +224,57 @@ type fieldPlan struct {
 	patch  bool
 }
 
+// jsonTag is the encoding/json tag of a member; ok is false when no tag can
+// express the name (encoding/json would silently use the Go field's name),
+// and the tag then leaves the member out, so that it cannot take another
+// member's name.
+func jsonTag(name string, omitEmpty bool) (tag string, ok bool) {
+	if !taggableName(name) {
+		return "-", false
+	}
+	switch {
+	case omitEmpty:
+		return name + ",omitempty", true
+	case name == "-":
+		// A bare "-" means "skip this field".
+		return "-,", true
+	}
+	return name, true
+}
+
+// taggableName is the rule of encoding/json for names in tags.
+func taggableName(name string) bool {
+	for _, c := range name {
+		if !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c) && !unicode.IsLetter(c) && !unicode.IsDigit(c) {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// structTag is a struct tag literal: a raw string, unless the tag holds a
+// backtick, which would end it.
+func structTag(tag string) string {
+	text := "json:" + goString(tag)
+	if strings.Contains(text, "`") {
+		return goString(text)
+	}
+	return "`" + text + "`"
+}
+
+// fieldTag is the tag of a field of the Go type owner; a name that no tag can
+// express is reported once.
+func (g *gen) fieldTag(owner string, f *Field, omitEmpty bool) string {
+	tag, ok := jsonTag(f.WireName, omitEmpty)
+	if !ok && !g.untagged[f] {
+		g.untagged[f] = true
+		g.diags = append(g.diags, diagnostic{Code: "GO007", Severity: "warning",
+			Message: fmt.Sprintf("property %q of %s cannot be named in a Go struct tag; its field is not read or written by encoding/json", f.WireName, owner),
+			Help:    "Pass the member through Client.Invoke with a map, or read it from Response.Raw."})
+	}
+	return tag
+}
+
 func (g *gen) fieldPlans(t *goType) []fieldPlan {
 	s := t.shape
 	words := make([][]string, len(s.Fields))
@@ -238,19 +290,19 @@ func (g *gen) fieldPlans(t *goType) []fieldPlan {
 		patch := false
 		switch f.Presence {
 		case "required":
-			typ, tag = base, f.WireName
+			typ, tag = base, g.fieldTag(t.name, f, false)
 			if g.recursiveRef(&f.Ty) {
 				typ = "*" + base
 			}
 		case "required_nullable":
-			typ, tag = base, f.WireName
+			typ, tag = base, g.fieldTag(t.name, f, false)
 			if !pointerLike(base) {
 				typ = "*" + base
 			}
 		case "optional_nullable":
-			typ, tag, patch = "*tungsten.Patch["+base+"]", f.WireName+",omitempty", true
+			typ, tag, patch = "*tungsten.Patch["+base+"]", g.fieldTag(t.name, f, true), true
 		default:
-			typ, tag = base, f.WireName+",omitempty"
+			typ, tag = base, g.fieldTag(t.name, f, true)
 			if base != "json.RawMessage" && !strings.HasPrefix(base, "*") {
 				typ = "*" + base
 			}
@@ -365,7 +417,7 @@ func (g *gen) writeRecord(w *writer, t *goType) {
 			notes = append(notes, "Sensitive: never log it.")
 		}
 		docComment(w, f.goName, f.field.Doc, notes...)
-		w.line("%s %s `json:%s`", f.goName, f.goType, goString(f.tag))
+		w.line("%s %s %s", f.goName, f.goType, structTag(f.tag))
 	}
 	extra := ""
 	if s.Additional.Kind == "typed" && s.Additional.Values != nil {
@@ -460,9 +512,9 @@ func (g *gen) writeUnion(w *writer, t *goType) {
 	for i := range names {
 		tag := ""
 		if s.Variants[i].Tag != nil {
-			tag = fmt.Sprintf(" (%s %q)", s.Discriminator.Property, *s.Variants[i].Tag)
+			tag = fmt.Sprintf(" (%s %q)", oneLine(s.Discriminator.Property), *s.Variants[i].Tag)
 		}
-		w.line("// %s is the %s variant%s.", names[i], s.Variants[i].Name.Wire, tag)
+		w.line("// %s is the %s variant%s.", names[i], oneLine(s.Variants[i].Name.Wire), tag)
 		w.line("%s %s", names[i], types[i])
 	}
 	w.line("}")

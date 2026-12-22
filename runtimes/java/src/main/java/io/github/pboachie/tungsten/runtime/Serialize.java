@@ -303,7 +303,8 @@ final class Serialize {
     // ------------------------------------------------------------ bodies
 
     /** One part of a multipart body. */
-    record Part(String name, String kind, String text, byte[] data, String filename, String contentType) {}
+    record Part(String name, String kind, String text, byte[] data, String filename, String contentType,
+            List<OperationDescriptor.PartHeader> headers) {}
 
     /** What goes on the wire: nothing, bytes, or multipart parts. */
     static final class Payload {
@@ -404,6 +405,52 @@ final class Serialize {
         return out;
     }
 
+    /** The form fields that are sent, still structured, so that redaction reaches values inside objects and arrays. */
+    private static JsonObject sentForm(JsonObject o) {
+        JsonObject fields = new JsonObject();
+        for (String k : o.keys()) {
+            Object item = o.get(k);
+            if (item instanceof List<?> list) {
+                List<Object> kept = new ArrayList<>(list);
+                kept.removeIf(java.util.Objects::isNull);
+                item = kept.isEmpty() ? null : kept;
+            }
+            if (item != null) {
+                fields.set(k, item);
+            }
+        }
+        return fields;
+    }
+
+    /** Redacted form fields as shown: each value as text, a repeated key as an array of every value sent. */
+    private static Object shownForm(Object redacted) {
+        return shownFields(redacted, Serialize::scalar, true);
+    }
+
+    /** Redacted multipart fields as shown: objects as they are, other values as text. */
+    private static Object shownParts(Object redacted) {
+        return shownFields(redacted, x -> x instanceof JsonObject ? x : scalar(x), false);
+    }
+
+    private static Object shownFields(Object redacted, UnaryOperator<Object> show, boolean unwrap) {
+        if (!(redacted instanceof JsonObject o)) {
+            return redacted;
+        }
+        JsonObject out = new JsonObject();
+        for (String k : o.keys()) {
+            if (o.get(k) instanceof List<?> list) {
+                List<Object> items = new ArrayList<>();
+                for (Object x : list) {
+                    items.add(show.apply(x));
+                }
+                out.set(k, unwrap && items.size() == 1 ? items.get(0) : items);
+            } else {
+                out.set(k, show.apply(o.get(k)));
+            }
+        }
+        return out;
+    }
+
     static String binaryDisplay(int n, String media) {
         return media == null || media.isEmpty() ? "<" + n + " bytes>" : "<" + n + " bytes of " + media + ">";
     }
@@ -419,13 +466,11 @@ final class Serialize {
             case "form": {
                 List<Pair> pairs = formPairs(v);
                 List<String> parts = new ArrayList<>();
-                JsonObject raw = new JsonObject();
                 for (Pair p : pairs) {
                     parts.add(Text.encodeFormComponent(p.k) + "=" + Text.encodeFormComponent(p.v));
-                    raw.set(p.k, p.v);
                 }
                 byte[] text = Text.utf8(String.join("&", parts));
-                return new Encoded(Payload.of(text), media, redact.apply(raw), text);
+                return new Encoded(Payload.of(text), media, shownForm(redact.apply(sentForm((JsonObject) v))), text);
             }
             case "multipart": {
                 if (!(v instanceof JsonObject)) {
@@ -454,6 +499,7 @@ final class Serialize {
                     String declared = d.partContentTypes().get(k);
                     boolean declaredJson = declared != null && Classify.isJsonMedia(
                             declared.split(";", 2)[0].trim().toLowerCase(java.util.Locale.ROOT));
+                    List<OperationDescriptor.PartHeader> headers = partHeaders(d, k, v);
                     for (Object x : list) {
                         Binary bin = Binary.of(x);
                         if (bin != null) {
@@ -464,18 +510,18 @@ final class Serialize {
                             shown.add(binaryDisplay(bin.length(), own));
                             parts.add(new Part(k, "file", null, bin.data(),
                                     bin.filename() != null ? bin.filename() : k,
-                                    own != null ? own : "application/octet-stream"));
+                                    own != null ? own : "application/octet-stream", headers));
                         } else if (x instanceof JsonObject) {
                             parts.add(new Part(k, "json", Json.write(x), null, null,
-                                    declaredJson ? declared : "application/json"));
+                                    declaredJson ? declared : "application/json", headers));
                             shown.add(x);
                         } else if (declared != null) {
                             parts.add(new Part(k, "typed", declaredJson ? Json.write(x) : scalar(x), null, null,
-                                    declared));
-                            shown.add(scalar(x));
+                                    declared, headers));
+                            shown.add(x);
                         } else {
-                            parts.add(new Part(k, "text", scalar(x), null, null, null));
-                            shown.add(scalar(x));
+                            parts.add(new Part(k, "text", scalar(x), null, null, null, headers));
+                            shown.add(x);
                         }
                     }
                     if (isArray) {
@@ -484,7 +530,7 @@ final class Serialize {
                         display.set(k, shown.isEmpty() ? null : shown.get(0));
                     }
                 }
-                return new Encoded(new Payload(false, null, parts), null, redact.apply(display),
+                return new Encoded(new Payload(false, null, parts), null, shownParts(redact.apply(display)),
                         Text.utf8(Json.canonical(v)));
             }
             case "bytes": {
@@ -521,6 +567,25 @@ final class Serialize {
         }
     }
 
+    /**
+     * The declared headers of one multipart field's parts. Content-Disposition and Content-Type are
+     * the part's own and never come from here.
+     */
+    private static List<OperationDescriptor.PartHeader> partHeaders(OperationDescriptor.Body d, String field, Object v)
+            throws Problem {
+        List<OperationDescriptor.PartHeader> out = new ArrayList<>();
+        for (OperationDescriptor.PartHeader h : d.partHeaders().getOrDefault(field, List.of())) {
+            if (h.name().equalsIgnoreCase("content-disposition") || h.name().equalsIgnoreCase("content-type")) {
+                continue;
+            }
+            if (!Text.validHeaderName(h.name()) || !Text.validHeaderValue(h.value())) {
+                throw new Problem("body", "multipart part headers with valid names and values", v);
+            }
+            out.add(h);
+        }
+        return out;
+    }
+
     /** A multipart body and its content type. */
     static Map.Entry<byte[], String> multipart(List<Part> parts) {
         String boundary = "tungsten-" + Text.hex(Text.randomBytes(12));
@@ -541,6 +606,9 @@ final class Serialize {
                     break;
                 default:
                     head.append("Content-Disposition: form-data; name=\"").append(escapeQuotes(p.name())).append("\"\r\n");
+            }
+            for (OperationDescriptor.PartHeader h : p.headers()) {
+                head.append(h.name()).append(": ").append(h.value()).append("\r\n");
             }
             head.append("\r\n");
             out.writeBytes(Text.utf8(head.toString()));

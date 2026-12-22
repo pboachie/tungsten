@@ -419,6 +419,8 @@ impl ExportPages {
         Ok(())
     }
 
+    /// The next page with its checkpoint, the final error, or `None` at the
+    /// end. A dropped future is handled as by [`Pages::next`](crate::Pages::next).
     pub async fn next(&mut self) -> Option<Result<CheckpointPage<Value>>> {
         let span = self
             .telemetry
@@ -441,8 +443,10 @@ impl ExportPages {
         }
         let item = crate::verify::with_deadline_at(
             self.deadline,
-            self.core
-                .page_step(&self.op, &mut self.state, &self.opts, None),
+            Box::pin(
+                self.core
+                    .page_step(&self.op, &mut self.state, &self.opts, None),
+            ),
         )
         .await;
         let resuming = std::mem::replace(&mut self.resuming, false);

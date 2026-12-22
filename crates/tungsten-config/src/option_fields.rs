@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 
 /// Fixed defaults shared with the emitters.
 pub const PACKAGE_VERSION: &str = "0.1.0";
-pub const CSHARP_RUNTIME: &str = "0.1.4";
-pub const FSHARP_RUNTIME: &str = "0.1.4";
-pub const JAVA_RUNTIME: &str = "0.1.4";
-pub const KOTLIN_RUNTIME: &str = "0.1.4";
-pub const DART_RUNTIME_CONSTRAINT: &str = "^0.1.4";
-pub const RUBY_RUNTIME_REQUIREMENT: &str = "~> 0.1.4";
+pub const CSHARP_RUNTIME: &str = "0.2.0";
+pub const FSHARP_RUNTIME: &str = "0.2.0";
+pub const JAVA_RUNTIME: &str = "0.2.0";
+pub const KOTLIN_RUNTIME: &str = "0.2.0";
+pub const DART_RUNTIME_CONSTRAINT: &str = "^0.2.0";
+pub const RUBY_RUNTIME_REQUIREMENT: &str = "~> 0.2.0";
 /// `@elysra/tungsten-mcp` and `@elysra/tungsten-runtime` ranges of MCP and WebMCP packages.
-pub const NPM_RUNTIME_RANGE: &str = "^0.1.4";
+pub const NPM_RUNTIME_RANGE: &str = "^0.2.0";
 
 /// JSON type a field accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,14 +336,13 @@ pub const MCP_PYTHON: DeclaredOptions = DeclaredOptions {
             "the SDK version required (`==`); default from the `python` target",
         ),
         s("sdk_path", "the SDK from a local path (a uv path source)"),
-        d(
+        s(
             "runtime",
-            "`tungsten-mcp` version specifier",
-            ">=0.1.4,<0.2.0",
+            "`tungsten-runtime-mcp` version specifier; required without `runtime_path`, because the runtime is not published",
         ),
         s(
             "runtime_path",
-            "`tungsten-mcp` from a local path (a uv path source)",
+            "`tungsten-runtime-mcp` from a local path (a uv path source); required without `runtime`",
         ),
         s(
             "sdk_runtime_path",

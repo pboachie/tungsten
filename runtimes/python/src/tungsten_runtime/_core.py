@@ -58,7 +58,7 @@ from ._classify import (
     verify_callable,
 )
 from ._confirm import CONFIRMATION_TTL_MS, check_token, issue_token, token_expiry
-from ._download import DownloadFailure, DownloadStart, TransferProgress, declared_length
+from ._download import DownloadFailure, DownloadStart, TransferProgress, body_length
 from ._effects import (
     CANCELLED_SEND,
     Answered,
@@ -80,6 +80,7 @@ from ._effects import (
     StreamFailed,
     Streaming,
     TimedOut,
+    Track,
     acquire,
     close_stream,
     emit,
@@ -213,7 +214,7 @@ from .types import (
 
 #: Version of ``tungsten-runtime``, sent in ``X-Tungsten-Runtime``; kept
 #: equal to ``pyproject.toml`` ``version``.
-RUNTIME_VERSION: Final = "0.1.6"
+RUNTIME_VERSION: Final = "0.2.0"
 
 Purpose = Literal["call", "preview", "server_preview", "macro_preview"]
 
@@ -226,6 +227,8 @@ _DEFAULT_RETRIES: Final = {
     "honor_retry_after": True,
 }
 _DEFAULT_TIMEOUT_MS: Final = 30_000
+#: Largest answer of a client-credentials token request, in decoded bytes.
+_MAX_CLIENT_TOKEN_BYTES: Final = 1_048_576
 _DEFAULT_POLL_INTERVAL_MS: Final = 1000
 _DEFAULT_VERIFY_BUDGET_MS: Final = 30_000
 _DEFAULT_MACRO_BUDGET_MS: Final = 30_000
@@ -298,6 +301,8 @@ class Answer:
     result: Ok[Any] | Err
     raw: object = UNSET
     request_url: str | None = dataclass_field(default=None, repr=False)
+    #: Decoded body bytes read of the buffered response ``result`` describes.
+    received: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,7 +322,7 @@ class _PageControl:
     last_stop: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Prepared:
     """A request ready to send, with its redacted rendering."""
 
@@ -343,6 +348,9 @@ class Prepared:
     oauth: str | None = None
     #: A streamed body (``body`` is then None): each attempt reads it anew.
     upload: UploadSource | None = None
+    #: The last OUTCOME_UNKNOWN of this mutation, over every send of it: it
+    #: stands when what ends the call says nothing about that attempt.
+    unknown: Answer | None = None
 
 
 def _fail(error: Diagnostic, partial: object = None) -> Err:
@@ -450,6 +458,51 @@ _CALL_DEADLINE: Final = "\x00tungsten.call_deadline"
 _TELEMETRY_SPAN: Final = "\x00tungsten.telemetry_span"
 
 
+#: The call-options entry holding the ``_Changes`` of the public call.
+_CHANGES: Final = "\x00tungsten.changes"
+#: The API's own message in a remediation (``classify_error``).
+_SERVER_MESSAGE: Final = re.compile(r' Server message: "(?:[^"\\]|\\.)*"')
+
+
+@dataclass(slots=True)
+class _Changes:
+    """What one public call has changed so far, for the report of its
+    cancellation: the mutations the server accepted, and the last one whose
+    outcome is unknown."""
+
+    subject: str
+    applied: list[str] = dataclass_field(default_factory=list[str])
+    unknown: Diagnostic | None = None
+    #: The answer ``unknown`` was reported in.
+    lost: Answer | None = None
+
+    def report(self) -> Diagnostic | None:
+        """The envelope of these changes, without response values; None
+        without any."""
+        names = ", ".join(dict.fromkeys(self.applied))
+        if self.unknown is not None:
+            text = _SERVER_MESSAGE.sub("", self.unknown["remediation"])
+            return with_fields(
+                self.unknown,
+                operation=self.subject,
+                received_value=None,
+                remediation=f"{text} Already applied: {names}." if names else text,
+            )
+        if not names:
+            return None
+        return diagnostic(
+            self.subject,
+            "UNEXPECTED_RESPONSE",
+            retryable="never",
+            remediation=f"The server accepted {names}. Do not repeat it; check the current state first.",
+        )
+
+
+def _changes_of(opts: Mapping[str, object]) -> _Changes | None:
+    changes = opts.get(_CHANGES)
+    return changes if isinstance(changes, _Changes) else None
+
+
 def _span_of(opts: Mapping[str, object]) -> TelemetrySpan | None:
     span = opts.get(_TELEMETRY_SPAN)
     return span if isinstance(span, TelemetrySpan) else None
@@ -482,15 +535,22 @@ def _watch_items(flow: Flow[T], last: list[object]) -> Flow[T]:
         flow.close()
 
 
-def _end_span(span: TelemetrySpan, result: object, call: bool) -> None:
+def _end_span(span: TelemetrySpan, result: object, call: bool, received: int | None) -> None:
     """End ``span`` with a public result (none: the iteration ended without
-    an item). Only a ``call`` reports its final HTTP status."""
+    an item). Only a ``call`` reports its final HTTP status and body size
+    (``received``)."""
     if result is _CANCELLED:
         span.end({}, True, None)
     elif isinstance(result, Ok):
-        span.end(None, False, cast(Ok[object], result).meta.status if call else None)
+        span.end(
+            None,
+            False,
+            cast(Ok[object], result).meta.status if call else None,
+            received if call else None,
+        )
     elif isinstance(result, Err):
-        span.end(result.error, False, result.error["http_status"] if call else None)
+        status = result.error["http_status"] if call else None
+        span.end(result.error, False, status, None if status is None else received)
     else:
         span.end(None, False, None)
 
@@ -676,7 +736,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._call(op, args, resolved, None, None),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -693,6 +753,9 @@ class Engine:
         """Run one public entry point as a telemetry operation (when telemetry
         is on); ``run`` gets the resolved call options carrying the span."""
         resolved = self._call_options(opts)
+        changes = _Changes(str_field(op, "id") or "<unknown operation>")
+        resolved[_CHANGES] = changes
+        yield Track(changes.report)
         span = self._start_span(op, entry)
         if span is not None:
             resolved[_TELEMETRY_SPAN] = span
@@ -703,7 +766,8 @@ class Engine:
                 span.end({}, True, None)
             raise
         if span is not None:
-            _end_span(span, result_of(value), entry == "call")
+            received = value.received if isinstance(value, Answer) else None
+            _end_span(span, result_of(value), entry == "call", received)
         return value
 
     def _start_span(self, op: object, entry: TelemetryEntry) -> TelemetrySpan | None:
@@ -814,7 +878,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._download(op, args, resolved),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -836,7 +900,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._poll(op, args, until, interval_ms, budget_ms, resolved, None),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -871,6 +935,14 @@ class Engine:
             lambda result: result,
         )
         return result
+
+    def _interrupted(self, op: OperationDescriptor, sent: bool, opts: Mapping[str, object]) -> Answer:
+        """The answer of a call its deadline interrupted, for example during
+        the token refresh after a 401: the earlier attempt whose outcome is
+        unknown, if there is one."""
+        changes = _changes_of(opts)
+        lost = changes.lost if changes is not None else None
+        return lost or Answer(self._deadline_expired(op, sent))
 
     def _deadline_expired(self, subject: object, sent: bool) -> Err:
         """The answer of a call its deadline interrupted outside an attempt.
@@ -912,7 +984,9 @@ class Engine:
     # ---------------------------------------------------------- options
 
     def _call_options(self, opts: object) -> dict[str, object]:
-        resolved = {k: v for k, v in entries_of(opts).items() if k not in (_CALL_DEADLINE, _TELEMETRY_SPAN)}
+        resolved = {
+            k: v for k, v in entries_of(opts).items() if k not in (_CALL_DEADLINE, _TELEMETRY_SPAN, _CHANGES)
+        }
         ms = bounded(_opt(resolved, "deadline_ms"), bounded(self.options.deadline_ms, 0, 0), 0)
         if ms > 0:
             resolved[_CALL_DEADLINE] = _monotonic_ms() + ms
@@ -1125,7 +1199,7 @@ class Engine:
             elif why == "lost":
                 cause = f"The connection failed {after}, before the body ended."
             elif why == "truncated":
-                declared = declared_length(meta.headers.get("content-length")) or 0
+                declared = body_length(meta.headers) or 0
                 cause = f"The body ended {after}, short of its Content-Length of {declared}."
             elif why == "oversized":
                 cause = f"The body is larger than the limit of {max_bytes or 0} bytes (max_bytes); the download was abandoned {after}."
@@ -1189,7 +1263,7 @@ class Engine:
             cast(Callable[[TransferProgress], object], observer) if callable(observer) else None,
             failure,
         )
-        length = declared_length(meta.headers.get("content-length"))
+        length = body_length(meta.headers)
         if max_bytes is not None and length is not None and length > max_bytes:
             if stream is not None:
                 yield from close_stream(stream)
@@ -2020,8 +2094,18 @@ class Engine:
                 },
                 body=form_text(form).encode("ascii"),
                 timeout_ms=bounded(self.options.timeout_ms, _DEFAULT_TIMEOUT_MS, 1),
+                max_response_bytes=_MAX_CLIENT_TOKEN_BYTES,
             )
         )
+        if isinstance(outcome, Answered) and outcome.refused_coding is not None:
+            raise TokenError(
+                f"The OAuth2 token endpoint for {name} answered with {outcome.refused_coding}, which this runtime "
+                "does not decode; check the token URL and any proxy in front of it."
+            )
+        if isinstance(outcome, Answered) and outcome.body_failure == "oversized":
+            raise TokenError(
+                f"The OAuth2 token endpoint for {name} returned a response larger than {_MAX_CLIENT_TOKEN_BYTES} bytes."
+            )
         if not isinstance(outcome, Answered) or outcome.body is None:
             raise TokenError(
                 f"The OAuth2 token endpoint for {name} could not be reached; check network access and the token URL."
@@ -2042,6 +2126,14 @@ class Engine:
         self._token_cache[name] = (token, time.time() * 1000 + lifetime)
         return token
 
+    def _forget_token(self, authorization: str | None) -> None:
+        """Drop the cached client-credentials token a request the API answered
+        with 401 carried, so the next call fetches a new one; a token cached
+        meanwhile stays."""
+        for name, entry in list(self._token_cache.items()):
+            if authorization == f"Bearer {entry[0]}" and self._token_cache.get(name) is entry:
+                self._token_cache.pop(name, None)
+
     # ----------------------------------------------------------- sending
 
     def _send(
@@ -2058,12 +2150,15 @@ class Engine:
         timeout_ms = self._timeout(opts)
         deadline = _deadline_of(opts)
         span = _span_of(opts)
+        changes = _changes_of(opts)
         attempts = 0
         previous_mutation_failure: Answer | None = None
         while True:
             if deadline is not None and _monotonic_ms() >= deadline:
-                return previous_mutation_failure or Answer(
-                    _deadline_failure(op["id"], "before the request could be sent")
+                return (
+                    prepared.unknown
+                    or previous_mutation_failure
+                    or Answer(_deadline_failure(op["id"], "before the request could be sent"))
                 )
             attempts += 1
             ctx = RequestContext(
@@ -2085,8 +2180,10 @@ class Engine:
                 )
                 for name, value in headers.items()
             ):
-                return previous_mutation_failure or Answer(
-                    _fail(diagnostic(op["id"], "AUTH_FAILED", remediation=INSECURE_HTTP_AUTH))
+                return (
+                    prepared.unknown
+                    or previous_mutation_failure
+                    or Answer(_fail(diagnostic(op["id"], "AUTH_FAILED", remediation=INSECURE_HTTP_AUTH)))
                 )
             queue_start = now_ms()
             try:
@@ -2107,7 +2204,7 @@ class Engine:
                             attempt=span.attempt + 1,
                             reason="deadline",
                         )
-                    return previous_mutation_failure or Answer(expired)
+                    return prepared.unknown or previous_mutation_failure or Answer(expired)
                 refused = self._rejected(op, admitted, stream is True)
                 if span is not None:
                     span.phase(
@@ -2118,7 +2215,7 @@ class Engine:
                         attempt=span.attempt + 1,
                         reason=_queue_reason(refused),
                     )
-                return previous_mutation_failure or Answer(_fail(refused))
+                return prepared.unknown or previous_mutation_failure or Answer(_fail(refused))
             if admitted is not None and span is not None:
                 span.phase("queue", queue_start, None, False, attempt=span.attempt + 1, reason="admitted")
             attempt_number = span.next_attempt() if span is not None else 0
@@ -2143,6 +2240,7 @@ class Engine:
                         idle_ms,
                         deadline,
                         self._max_response_bytes(opts),
+                        prepared.display_url,
                     )
                 )
                 outcome = _mark_deadline(outcome, deadline)
@@ -2192,6 +2290,7 @@ class Engine:
                             idle_ms,
                             deadline,
                             self._max_response_bytes(opts),
+                            target[1],
                         )
                     )
                     outcome = _mark_deadline(outcome, deadline)
@@ -2232,7 +2331,10 @@ class Engine:
             finally:
                 if admitted is not None and not handed_off:
                     admitted.release()
+            if isinstance(outcome, Answered) and outcome.status == 401:
+                self._forget_token(prepared.headers.get("Authorization"))
             result = answer.result
+            received = outcome.received if isinstance(outcome, Answered) and rejected is None else None
             if span is not None:
                 if isinstance(result, Ok):
                     span.attempt_end(attempt_number, attempt_start, None, False, result.meta.status)
@@ -2241,9 +2343,28 @@ class Engine:
                         attempt_number, attempt_start, result.error, False, result.error["http_status"]
                     )
             if isinstance(result, Ok):
-                return replace(answer, request_url=current_url)
+                prepared.unknown = None
+                if mutation and changes is not None:
+                    changes.unknown = changes.lost = None
+                    # Who reads a stream or download knows that it was accepted.
+                    if not isinstance(result.value, Streaming):
+                        changes.applied.append(op["id"])
+                return replace(answer, request_url=current_url, received=received)
             error = scrub_diagnostic(result.error, prepared.secrets)
-            done = Answer(_fail(error, result.partial), answer.raw)
+            final = Answer(_fail(error, result.partial), answer.raw, received=received)
+            # The server cannot have processed this attempt: it was not sent, or
+            # its upload was abandoned before the last byte.
+            unprocessed = rejected is not None or isinstance(outcome, NotSent)
+            if (
+                mutation
+                and error["category"] == "OUTCOME_UNKNOWN"
+                and (prepared.unknown is None or not unprocessed)
+            ):
+                prepared.unknown = final
+                if changes is not None:
+                    changes.unknown, changes.lost = error, final
+            # An answer that ends the call by itself is returned as it is.
+            done = prepared.unknown if prepared.unknown is not None and unprocessed else final
             if attempts > retries.max or error["category"] not in _RETRY_CATEGORIES:
                 return done
             if error["retryable"] in ("never", "after_remediation"):
@@ -2267,9 +2388,10 @@ class Engine:
                     delay = ceiling / 2 + rnd * ceiling / 2
                 else:
                     delay = rnd * ceiling
-            # Callers sharing a quota share one retry budget.
+            # Callers sharing a quota share one retry budget. An answer that asked for the
+            # attempt it refuses does not settle what became of an earlier one.
             if self.scheduler is not None and not self.scheduler.allow_retry(self._scope_key(prepared.url)):
-                return previous_mutation_failure or done
+                return prepared.unknown or done
             for m in self._middleware():
                 yield from observe(_hook(m, "on_retry"), ctx, error)
             if mutation:
@@ -2284,7 +2406,7 @@ class Engine:
                         False,
                         attempt=attempt_number,
                     )
-                return done
+                return prepared.unknown or done
             backoff_start = now_ms()
             try:
                 yield from sleep(delay)
@@ -2621,6 +2743,11 @@ class Engine:
                 if mutation
                 else "The read is incomplete."
             )
+            cause = (
+                f"The response uses {outcome.refused_coding}, which this runtime does not decode; its body was not read."
+                if outcome.refused_coding is not None
+                else "Response exceeded maxResponseBytes and was abandoned."
+            )
             return Answer(
                 _fail(
                     diagnostic(
@@ -2631,7 +2758,7 @@ class Engine:
                         request_id=request_id,
                         retryable="never",
                         next_action=hint,
-                        remediation=f"Response exceeded maxResponseBytes and was abandoned. {after}",
+                        remediation=f"{cause} {after}",
                         attempts=attempts,
                     )
                 )
@@ -2794,6 +2921,8 @@ class Engine:
     def _preview(
         self, op: OperationDescriptor, args: object, opts: Mapping[str, object]
     ) -> Flow[Ok[PreviewResult] | Err]:
+        # A server preview changes nothing.
+        opts = {k: v for k, v in opts.items() if k != _CHANGES}
         prepared = yield from self._prepare(op, args, opts, "preview", None, None)
         if isinstance(prepared, Err):
             return prepared
@@ -3483,7 +3612,7 @@ class Engine:
             if not text_data:
                 try:
                     value = parse_json(event.data)
-                except ValueError:
+                except (ValueError, RecursionError):
                     return failure(
                         failed_parameter=f"events[{index}]",
                         received_value=envelope_value(event.data, False),
@@ -3628,6 +3757,10 @@ class Engine:
                 return
             if resume_id is not None:
                 prepared.headers.set("Last-Event-ID", resume_id)
+            if mutation:
+                # A reconnect that is never sent says nothing about the
+                # mutation, which the server accepted.
+                prepared.unknown = Answer(interrupted("idle" if drop == "idle" else "lost"))
             again = yield from self._send(prepared, stream_opts, True, idle_ms)
             again_result = again.result
             if isinstance(again_result, Err):

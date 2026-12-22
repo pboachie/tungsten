@@ -357,6 +357,7 @@ type multipartPart struct {
 	data        []byte
 	filename    string
 	contentType string
+	headers     []PartHeader
 }
 
 // payload is what goes on the wire.
@@ -451,11 +452,103 @@ func formPairs(v any, parameter string) ([]pair, *serializationError) {
 	return out, nil
 }
 
+// sentForm is the form fields that are sent, still structured, so that
+// redaction reaches values inside objects and arrays.
+func sentForm(v any) any {
+	fields := NewObject()
+	o, ok := v.(*Object)
+	if !ok {
+		return fields
+	}
+	for _, k := range o.keys {
+		item := o.vals[k]
+		if list, ok := item.([]any); ok {
+			var kept []any
+			for _, x := range list {
+				if x != nil {
+					kept = append(kept, x)
+				}
+			}
+			if len(kept) > 0 {
+				fields.Set(k, kept)
+			}
+		} else if item != nil {
+			fields.Set(k, item)
+		}
+	}
+	return fields
+}
+
+// shownForm is redacted form fields as shown: each value as text, a repeated
+// field as an array of every value sent.
+func shownForm(redacted any) any {
+	return shownFields(redacted, func(x any) any { return scalar(x) }, true)
+}
+
+// shownParts is redacted multipart fields as shown: objects as they are,
+// other values as text.
+func shownParts(redacted any) any {
+	return shownFields(redacted, func(x any) any {
+		if _, ok := x.(*Object); ok {
+			return x
+		}
+		return scalar(x)
+	}, false)
+}
+
+func shownFields(redacted any, show func(any) any, unwrap bool) any {
+	o, ok := redacted.(*Object)
+	if !ok {
+		return redacted
+	}
+	out := NewObject()
+	for _, k := range o.keys {
+		list, ok := o.vals[k].([]any)
+		if !ok {
+			out.Set(k, show(o.vals[k]))
+			continue
+		}
+		items := make([]any, len(list))
+		for i, x := range list {
+			items[i] = show(x)
+		}
+		if unwrap && len(items) == 1 {
+			out.Set(k, items[0])
+		} else {
+			out.Set(k, items)
+		}
+	}
+	return out
+}
+
 func binaryDisplay(n int, media string) string {
 	if media == "" {
 		return fmt.Sprintf("<%d bytes>", n)
 	}
 	return fmt.Sprintf("<%d bytes of %s>", n, media)
+}
+
+// partHeaders is the declared headers of one multipart field's parts; false
+// when one could not be written as a header line. Content-Disposition and
+// Content-Type are the part's own and never come from here.
+func partHeaders(parts []PartDescriptor, field string) ([]PartHeader, bool) {
+	var headers []PartHeader
+	for _, part := range parts {
+		if part.Name != field {
+			continue
+		}
+		for _, h := range part.Headers {
+			if strings.EqualFold(h.Name, "Content-Disposition") || strings.EqualFold(h.Name, "Content-Type") {
+				continue
+			}
+			if !validHeaderName(h.Name) || !validHeaderValue(h.Value) {
+				return nil, false
+			}
+			headers = append(headers, h)
+		}
+		break
+	}
+	return headers, true
 }
 
 // encodeBody encodes the value per the body descriptor.
@@ -476,13 +569,11 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 			return encodedBody{}, err
 		}
 		parts := make([]string, len(pairs))
-		raw := NewObject()
 		for i, p := range pairs {
 			parts[i] = encodeFormComponent(p.k) + "=" + encodeFormComponent(p.v)
-			raw.Set(p.k, p.v)
 		}
 		text := strings.Join(parts, "&")
-		return encodedBody{payload: payload{bytes: []byte(text)}, contentType: media, display: redact(raw), hashed: []byte(text), hasHash: true}, nil
+		return encodedBody{payload: payload{bytes: []byte(text)}, contentType: media, display: shownForm(redact(sentForm(v))), hashed: []byte(text), hasHash: true}, nil
 	case EncodeMultipart:
 		o, ok := v.(*Object)
 		if !ok {
@@ -515,6 +606,10 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 			}
 			essence, _, _ := strings.Cut(declared, ";")
 			declaredJSON := declared != "" && isJSONMedia(strings.ToLower(strings.TrimSpace(essence)))
+			headers, valid := partHeaders(d.Parts, k)
+			if !valid {
+				return encodedBody{}, &serializationError{parameter, "multipart part headers with valid names and values", v}
+			}
 			for _, x := range list {
 				if bin, ok := BinaryOf(x); ok {
 					ct := bin.ContentType
@@ -532,24 +627,24 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 					if !validMediaType(ct) {
 						return encodedBody{}, &serializationError{parameter, "multipart file content types that are valid media types", v}
 					}
-					parts = append(parts, multipartPart{name: k, kind: partFile, data: bin.Data, filename: name, contentType: ct})
+					parts = append(parts, multipartPart{name: k, kind: partFile, data: bin.Data, filename: name, contentType: ct, headers: headers})
 				} else if _, isObj := x.(*Object); isObj {
 					ct := "application/json"
 					if declaredJSON {
 						ct = declared
 					}
-					parts = append(parts, multipartPart{name: k, kind: partJSON, text: JSONText(x), contentType: ct})
+					parts = append(parts, multipartPart{name: k, kind: partJSON, text: JSONText(x), contentType: ct, headers: headers})
 					shown = append(shown, x)
 				} else if declared != "" {
 					text := scalar(x)
 					if declaredJSON {
 						text = JSONText(x)
 					}
-					parts = append(parts, multipartPart{name: k, kind: partJSON, text: text, contentType: declared})
-					shown = append(shown, scalar(x))
+					parts = append(parts, multipartPart{name: k, kind: partJSON, text: text, contentType: declared, headers: headers})
+					shown = append(shown, x)
 				} else {
-					parts = append(parts, multipartPart{name: k, kind: partText, text: scalar(x)})
-					shown = append(shown, scalar(x))
+					parts = append(parts, multipartPart{name: k, kind: partText, text: scalar(x), headers: headers})
+					shown = append(shown, x)
 				}
 			}
 			if isArray {
@@ -560,7 +655,7 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 				display.Set(k, nil)
 			}
 		}
-		return encodedBody{payload: payload{multipart: parts, isParts: true}, display: redact(display), hashed: []byte(CanonicalJSON(v)), hasHash: true}, nil
+		return encodedBody{payload: payload{multipart: parts, isParts: true}, display: shownParts(redact(display)), hashed: []byte(CanonicalJSON(v)), hasHash: true}, nil
 	case EncodeBytes:
 		var data []byte
 		if text, ok := v.(string); ok {

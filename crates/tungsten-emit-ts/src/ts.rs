@@ -3,12 +3,13 @@
 //! as JavaScript literals and doc text.
 
 use serde_json::Value;
+use tungsten_emit::{js_key, json_string};
 use tungsten_ir::Doc;
 
 /// A double-quoted string literal. JSON string syntax is valid TypeScript
-/// string syntax (U+2028 and U+2029 included since ES2019).
+/// string syntax.
 pub(crate) fn string_lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    json_string(s)
 }
 
 /// Whether `s` is an ASCII identifier name (`[A-Za-z_$][A-Za-z0-9_$]*`).
@@ -26,12 +27,10 @@ pub(crate) fn is_identifier(s: &str) -> bool {
 /// written as a computed key: as a plain key in an object literal it would
 /// set the prototype instead of defining a property.
 pub(crate) fn prop_key(name: &str) -> String {
-    if name == "__proto__" {
-        format!("[{}]", string_lit(name))
-    } else if is_identifier(name) {
+    if name != "__proto__" && is_identifier(name) {
         name.to_string()
     } else {
-        string_lit(name)
+        js_key(name)
     }
 }
 

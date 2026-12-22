@@ -41,7 +41,9 @@ use tungsten_core::{Diagnostic, Diagnostics};
 use tungsten_emit::sdk::{
     self, ClientPlan, DocumentOptions, MemberKind, NameMap, Namer, SdkPlan, TypeKind, UnionPlan,
 };
-use tungsten_emit::{CommentStyle, Emitter, FileSet, TargetConfig, Writer, header, header_text};
+use tungsten_emit::{
+    CommentStyle, Emitter, FileSet, TargetConfig, Writer, header, header_text, xml_comment,
+};
 use tungsten_ir::naming::Target;
 use tungsten_ir::{AuthScheme, Ir};
 
@@ -206,6 +208,9 @@ pub struct Ctx<'a> {
     pub single_model_namespace: bool,
     /// The F# name of every model ([`Ctx::placed_names`]).
     pub model_names: std::collections::BTreeMap<tungsten_ir::TypeId, String>,
+    /// The (F# namespace, name) of every model's union cases
+    /// ([`Ctx::placed_cases`]).
+    pub model_cases: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Ctx<'_> {
@@ -254,7 +259,7 @@ impl Ctx<'_> {
 
     /// `<PackageId>.fsproj` compiling `sources` in this order.
     pub fn fsproj(&self, sources: &[String]) -> String {
-        let header = header_text(self.ir).replace("--", "- -");
+        let header = xml_comment(&header_text(self.ir));
         let mut out = String::new();
         for line in header.lines() {
             out.push_str(&format!("<!-- {line} -->\n"));
@@ -410,8 +415,10 @@ fn context<'a>(
         opts,
         single_model_namespace: model_namespaces.len() <= 1,
         model_names: std::collections::BTreeMap::new(),
+        model_cases: std::collections::BTreeSet::new(),
     };
     ctx.model_names = ctx.placed_names();
+    ctx.model_cases = ctx.placed_cases();
     ctx
 }
 

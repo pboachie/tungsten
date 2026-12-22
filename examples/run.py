@@ -612,7 +612,7 @@ client.files().get_download(get(), &opts, DownloadOptions::default()).await?.sav
 ## An experimental native Python MCP server
 
 The recipe generates the `python` SDK and the experimental `mcp-python` server
-from the same contract, installs both with the `tungsten-mcp` runtime into a
+from the same contract, installs both with the `tungsten-runtime-mcp` runtime into a
 virtual environment, and drives the server over stdio with the official MCP
 Python client (`mcp==2.3.0`) against a loopback `tungsten mock`. Node is not
 involved. Expected output:
@@ -628,7 +628,7 @@ pets_pets_delete confirmed with the preview token deletes pet-1
 The server serves the same manifest as the `mcp` target, but only discrete
 tools over stdio: progressive disclosure, Streamable HTTP, streamed results
 and `run_script` are refused, never weakened (TG0729 reports them at generate
-time). See the `tungsten-mcp` runtime README's Limits section and
+time). See the `tungsten-runtime-mcp` runtime README's Limits section and
 [#154](https://github.com/pboachie/tungsten/issues/154).
 """,
     "webmcp-python": """
@@ -660,7 +660,7 @@ by default, plus the delete that `app.py` allowlists. Each user has their own
 API client and confirmation tokens. Every request needs the
 `X-Tungsten-WebMCP: 1` header and a same-origin `Origin`, and no CORS headers
 are sent. This is experimental. It runs in Node with a stub WebMCP backend, and
-a real WebMCP browser has not been qualified. See the `tungsten-mcp` and
+a real WebMCP browser has not been qualified. See the `tungsten-runtime-mcp` and
 `@elysra/tungsten-webmcp` READMEs and
 [#155](https://github.com/pboachie/tungsten/issues/155).
 """,

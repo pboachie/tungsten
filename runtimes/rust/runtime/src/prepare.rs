@@ -3,7 +3,8 @@
 //! of the request (the call pipeline is: call, preflight, auth, idempotency,
 //! send).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde_json::{Map, Value};
 use url::Url;
@@ -111,11 +112,26 @@ pub(crate) struct Prepared<'a> {
     pub oauth: Option<String>,
     /// Persists across retries and a 401 refresh of this logical request.
     pub may_have_sent: AtomicBool,
+    /// The last failure of this mutation that left its outcome unknown; it
+    /// stands when nothing after it was processed or gave a final answer.
+    pub lost: std::sync::Mutex<Option<Lost>>,
+    /// The attempt that may have reached the server without its outcome being
+    /// known (0: none). It outlives a dropped send, so the iterator that sends
+    /// this request again knows what became of it.
+    pub unsettled: Arc<AtomicU32>,
 }
 
-/// A [`Prepared`] request without its borrow of the operation: an open stream
-/// keeps it so that a reconnect resends the same request (one auth phase per
-/// logical call), as the TypeScript and Python runtimes do.
+/// An unknown outcome of an earlier attempt.
+pub(crate) struct Lost {
+    pub error: Error,
+    /// Body bytes read of the answer `error` describes, if it had one.
+    pub read: Option<u64>,
+}
+
+/// A [`Prepared`] request without its borrow of the operation: a stream keeps
+/// it so that a reconnect, or a `next` after one that was dropped, resends the
+/// same request (one auth phase per logical call), as the TypeScript and
+/// Python runtimes do on a reconnect.
 pub(crate) struct Detached {
     args: Map<String, Value>,
     method: HttpMethod,
@@ -131,6 +147,8 @@ pub(crate) struct Detached {
     secrets: SecretSet,
     oauth: Option<String>,
     may_have_sent: AtomicBool,
+    lost: std::sync::Mutex<Option<Lost>>,
+    unsettled: Arc<AtomicU32>,
 }
 
 impl Prepared<'_> {
@@ -150,6 +168,8 @@ impl Prepared<'_> {
             secrets: self.secrets,
             oauth: self.oauth,
             may_have_sent: self.may_have_sent,
+            lost: self.lost,
+            unsettled: self.unsettled,
         }
     }
 }
@@ -172,6 +192,8 @@ impl Detached {
             secrets: self.secrets,
             oauth: self.oauth,
             may_have_sent: self.may_have_sent,
+            lost: self.lost,
+            unsettled: self.unsettled,
         }
     }
 }
@@ -1057,6 +1079,8 @@ impl ClientCore {
             secrets,
             oauth,
             may_have_sent: AtomicBool::new(false),
+            lost: std::sync::Mutex::new(None),
+            unsettled: Arc::new(AtomicU32::new(0)),
         })
     }
 

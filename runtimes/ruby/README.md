@@ -74,7 +74,7 @@ grant an exception. Anonymous HTTP requests remain supported.
 
 ## Managed OAuth authorization
 
-In unreleased 0.2.0, `client.oauth(scheme).authorization_url` begins a managed
+`client.oauth(scheme).authorization_url` begins a managed
 authorization attempt. Configure the scheme with `flow: "authorizationCode"`,
 `client_id`, `redirect_uri`, and a `client_secret` only when the provider requires
 one. Qualify the provider's S256 support and issuer response before enabling them:
@@ -138,6 +138,10 @@ than the accepted byte cap. The monotonic token job deadline covers admitted
 reads, dispatch and final store predicates. A custom synchronous hook that
 ignores its deadline may block its owner until it settles; it cannot authorize
 a late token send or final mutation after a known expired deadline.
+A client-credentials token response has a fixed limit of 1 MiB (1,048,576 decoded
+bytes); a larger one fails with `AUTH_FAILED`. A 401 to a request sent with a
+cached client-credentials token drops that token, so the next call fetches a new
+one; the refused request is not sent again.
 
 `refresh` and automatic refresh share fenced work. `logout` fences the local
 generation before cleanup, invalidates pending attempts, and deselects stored
@@ -195,10 +199,10 @@ each supported platform, including Windows and WSL.
 
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
-wildcards); a file part's own media type wins. The entry's `headers` are not
-sent (the TypeScript, Python and Rust runtimes send those with a fixed
-value), and neither is positional or nested multipart encoding. Unreleased
-0.2.0 only.
+wildcards); a file part's own media type wins. Of the entry's `headers`, only
+those whose schema fixes one value (`const` or a one-value `enum`) are sent,
+on every part of the field; others are not, and neither is positional or
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -210,7 +214,7 @@ default variant's model. Schema validation of the response checks it against
 that variant's own field types. Without `defaultMapping` such a hash is
 returned as it is.
 
-In unreleased 0.2.0, `deadline_ms` (on `ClientOptions` or the call options) sets a total deadline
+`deadline_ms` (on `ClientOptions` or the call options) sets a total deadline
 for one logical call, separate from the per-attempt `timeout_ms`. It is measured on a monotonic
 clock and covers authentication, idempotency-key reservation, every attempt (each one's
 `timeout_ms` is cut to the time left), retry waits, response bodies and verification; for `pages`,
@@ -224,7 +228,7 @@ thread that is waited for only until the deadline and never killed, so other cal
 shared refresh's result; it stays bounded by its own timeout, and a custom store that blocks keeps
 its thread busy. Default: no total deadline.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.new(max_response_bytes: ...)` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -249,7 +253,8 @@ Schema `min_length`/`max_length` count Unicode code points (a surrogate pair is 
 surrogate is one), as JSON Schema does. A schema `pattern` is an ECMAScript expression run on
 Onigmo. One Onigmo cannot compile is accepted and reported through `on_diagnostic` as
 `PATTERN_UNCHECKED` (path, pattern and reason, never the value; once per path and pattern per
-call). Ruby matching has no time or length limit. Calling `Schema#validate` directly is silent unless
+call). So are a string over 65,536 characters and a match that takes longer than one second; the
+limit applies to each match. Calling `Schema#validate` directly is silent unless
 you pass a notes array.
 
 The runtime is synchronous and opens a new HTTP connection for each

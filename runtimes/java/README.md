@@ -89,10 +89,10 @@ each supported platform, including Windows and WSL.
 
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
-wildcards); a file part's own media type wins. The entry's `headers` are not
-sent (the TypeScript, Python and Rust runtimes send those with a fixed
-value), and neither is positional or nested multipart encoding. Unreleased
-0.2.0 only.
+wildcards); a file part's own media type wins. Of the entry's `headers`, only
+those whose schema fixes one value (`const` or a one-value `enum`) are sent,
+on every part of the field; others are not, and neither is positional or
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -103,7 +103,7 @@ object whose tag is missing, not a string or claimed by no other variant as the
 default variant; its own field types then apply. Without `defaultMapping`
 such an object is refused. A value that is not an object is always refused.
 
-In unreleased 0.2.0, `deadline(Duration)` (on `ClientOptions.Builder` or `CallOptions.Builder`)
+`deadline(Duration)` (on `ClientOptions.Builder` or `CallOptions.Builder`)
 sets a total deadline for one logical call, separate from the per-attempt `timeout`. It is
 measured on `System.nanoTime` and covers authentication, idempotency-key reservation, every
 attempt (each one's `timeout` is cut to the time left), retry waits, response bodies and
@@ -118,7 +118,7 @@ when it returns rather than cut short: an OAuth token request the calling thread
 but a waiting caller stops at its deadline) and a custom `IdempotencyStore`. Such work stays
 bounded by its own timeout. Default: no total deadline.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.Builder.maxResponseBytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -140,7 +140,8 @@ more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 
 Schema `min_length`/`max_length` count Unicode code points (a surrogate pair is one, a lone
-surrogate is one), as JSON Schema does. A schema `pattern` is a `java.util.regex` expression. One
+surrogate is one), as JSON Schema does. A schema `pattern` is a `java.util.regex` expression, except that
+`$` matches only at the end of the value, as in ECMAScript, not before a final line terminator. One
 Java cannot compile is accepted and reported through `onDiagnostic` as `PATTERN_UNCHECKED` (path,
 pattern and reason, never the value; once per path and pattern per call). So is a value longer than
 65,536 characters, a match that runs over one second, and a match that overflows the stack
@@ -226,7 +227,11 @@ token-job timeout. A custom socket/store can ignore cancellation and keep the
 synchronous call blocked; it cannot obtain a late managed commit. A store that
 committed before the deadline and then held its return can cause a failed result
 with a committed token; this is not a rollback guarantee. Ordinary requests and
-client-credentials transport semantics are separate from this OAuth-owned fence.
+client-credentials requests are separate from this OAuth-owned fence. A
+client-credentials token response has a fixed limit of 1 MiB (1,048,576 bytes); a
+larger one fails with `AUTH_FAILED`. A 401 to a request sent with a cached
+client-credentials token drops that token, so the next call fetches a new one; the
+refused request is not sent again.
 
 Migrate primitive callers deliberately to `lowLevelAuthorizationUrl(...)` and
 `lowLevelExchangeCode(...)` only when the application owns PKCE, state, issuer,

@@ -12,9 +12,8 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,8 +26,8 @@ use crate::client::ClientCore;
 use crate::envelope::Diag;
 use crate::idempotency::lock;
 use crate::oauth_attempt::{
-    self, AuthorizationAttempt, AuthorizationUrlParams, ExchangeCodeParams, IssuerDefense,
-    PendingAuthorization,
+    self, AuthorizationAttempt, AuthorizationState, AuthorizationUrlParams, ExchangeCodeParams,
+    IssuerDefense, PendingAuthorization,
 };
 use crate::serialize::{Payload, base64_text};
 use crate::transport::{AttemptOutcome, AttemptRequest, attempt};
@@ -41,6 +40,10 @@ use crate::util::{get_path_str, random_bytes};
 pub const EXPIRY_SKEW_MS: u64 = 30_000;
 
 const VERIFIER_BYTES: usize = 32;
+
+/// How often one acquisition reads the store again because another call's
+/// refresh committed first.
+const MAX_REREADS: u32 = 8;
 
 /// What the store keeps for one scheme. Secrets: `Debug` shows none.
 #[derive(Clone, PartialEq, Eq)]
@@ -320,14 +323,21 @@ impl TokenFailure {
     }
 }
 
-/// Serializes the refreshes of one scheme; `generation` counts the
-/// completed ones, so a caller that waited for the lock can tell that
-/// another caller refreshed meanwhile and use its token (a single flight).
-#[derive(Default)]
-pub(crate) struct Gate {
-    generation: AtomicU64,
-    token_epoch: AtomicU64,
-    lock: tokio::sync::Mutex<()>,
+/// Serializes the refreshes of one token epoch of a scheme (a single flight):
+/// a caller that waited for it and finds the epoch moved reads the store again.
+pub(crate) type Gate = tokio::sync::Mutex<()>;
+
+/// The login one acquisition began with, and what bounds its reads.
+struct Acquisition {
+    generation: u64,
+    logins: u64,
+    refreshes: u64,
+    until: Instant,
+    rereads: u32,
+}
+
+fn session_changed() -> TokenFailure {
+    TokenFailure::new("OAuth session changed; authorize again.")
 }
 
 fn missing_token(scheme: &str) -> TokenFailure {
@@ -431,25 +441,53 @@ impl ClientCore {
         Ok(gates.entry(key).or_default().clone())
     }
 
-    fn read_token(&self, scheme: &str) -> Option<StoredToken> {
-        let (generation, token_epoch) = self.authorization_version(scheme);
-        if !self.authorization_epoch_current(scheme, generation, token_epoch) {
-            return None;
+    fn acquisition(&self, scheme: &str) -> Acquisition {
+        let state = lock(&self.inner.oauth_authorization);
+        Acquisition {
+            generation: state.generation(scheme),
+            logins: AuthorizationState::completed(&state.logins, scheme),
+            refreshes: AuthorizationState::completed(&state.refreshes, scheme),
+            until: Instant::now() + self.inner.timeout.max(Duration::from_millis(1)),
+            rereads: 0,
         }
-        let stored = self
-            .inner
-            .token_store
-            .get(scheme)
-            .filter(|t| !t.access_token.is_empty());
-        if !self.authorization_epoch_current(scheme, generation, token_epoch) {
-            return None;
-        }
-        stored
     }
 
-    fn authorization_version(&self, scheme: &str) -> (u64, u64) {
+    /// The current token epoch when only refreshes moved the session since
+    /// `begun`: `None` after a logout or a new login.
+    fn same_login(&self, scheme: &str, begun: &Acquisition) -> Option<u64> {
         let state = lock(&self.inner.oauth_authorization);
-        (state.generation(scheme), state.token_epoch(scheme))
+        (state.active(scheme, begun.generation)
+            && AuthorizationState::completed(&state.logins, scheme) == begun.logins)
+            .then(|| state.token_epoch(scheme))
+    }
+
+    /// Admit one more read after another refresh replaced the token: none
+    /// was handed out yet. A logout or a new login refuses.
+    fn reread(&self, scheme: &str, begun: &mut Acquisition) -> Result<(), TokenFailure> {
+        if self.same_login(scheme, begun).is_none()
+            || begun.rereads >= MAX_REREADS
+            || Instant::now() >= begun.until
+        {
+            return Err(session_changed());
+        }
+        begun.rereads += 1;
+        Ok(())
+    }
+
+    /// The stored token, if any, and the epoch it belongs to.
+    fn read_token(
+        &self,
+        scheme: &str,
+        begun: &mut Acquisition,
+    ) -> Result<(Option<StoredToken>, u64), TokenFailure> {
+        loop {
+            let epoch = self.same_login(scheme, begun).ok_or_else(session_changed)?;
+            let stored = self.inner.token_store.get(scheme);
+            if self.same_login(scheme, begun) == Some(epoch) {
+                return Ok((stored.filter(|t| !t.access_token.is_empty()), epoch));
+            }
+            self.reread(scheme, begun)?;
+        }
     }
 
     fn authorization_epoch_current(&self, scheme: &str, generation: u64, token_epoch: u64) -> bool {
@@ -458,94 +496,89 @@ impl ClientCore {
     }
 
     /// The access token to send: the stored one, refreshed first when it
-    /// expires within [`EXPIRY_SKEW_MS`] (or `force`). The error is the text
-    /// shown in the `AUTH_FAILED` envelope.
-    pub(crate) async fn stored_token(&self, scheme: &str, force: bool) -> Result<String, String> {
-        self.stored_token_inner(scheme, force)
+    /// expires within [`EXPIRY_SKEW_MS`]. The error is the text shown in the
+    /// `AUTH_FAILED` envelope.
+    pub(crate) async fn stored_token(&self, scheme: &str) -> Result<String, String> {
+        self.acquire_token(scheme, false, &mut self.acquisition(scheme))
             .await
             .map_err(|f| f.message)
     }
 
-    async fn stored_token_inner(&self, scheme: &str, force: bool) -> Result<String, TokenFailure> {
-        let (authorization_generation, token_epoch) = self.authorization_version(scheme);
-        let missing = || missing_token(scheme);
-        let stored = self.read_token(scheme).ok_or_else(missing)?;
-        if !self.authorization_epoch_current(scheme, authorization_generation, token_epoch) {
-            return Err(TokenFailure::new("OAuth session changed; authorize again."));
-        }
-        let fresh = stored
-            .expires_at
-            .is_none_or(|at| at > self.now().saturating_add(EXPIRY_SKEW_MS));
-        if fresh && !force {
-            return Ok(stored.access_token);
-        }
-        // The refresh is its own task: a caller whose deadline passes, or
-        // whose future is dropped, stops waiting without cancelling a
-        // refresh other callers share.
-        let core = self.clone();
-        let owned = scheme.to_owned();
-        let refresh = async move {
-            core.refresh_flight(&owned, force, authorization_generation, token_epoch)
-                .await
-        };
-        match crate::verify::detached(refresh).await {
-            Ok(result) => result,
-            Err(crate::verify::Abandoned::Expired) => Err(TokenFailure::new(format!(
-                "The operation deadline expired while refreshing the OAuth2 token for {scheme}."
-            ))),
-            Err(crate::verify::Abandoned::Stopped) => Err(TokenFailure::new(format!(
-                "The OAuth2 token refresh for {scheme} stopped before it finished; call again."
-            ))),
+    async fn acquire_token(
+        &self,
+        scheme: &str,
+        force: bool,
+        begun: &mut Acquisition,
+    ) -> Result<String, TokenFailure> {
+        loop {
+            let (stored, token_epoch) = self.read_token(scheme, begun)?;
+            let stored = stored.ok_or_else(|| missing_token(scheme))?;
+            // A refresh another call completed meanwhile serves this one too.
+            let refreshes = AuthorizationState::completed(
+                &lock(&self.inner.oauth_authorization).refreshes,
+                scheme,
+            );
+            let fresh = stored
+                .expires_at
+                .is_none_or(|at| at > self.now().saturating_add(EXPIRY_SKEW_MS));
+            if refreshes != begun.refreshes || (fresh && !force) {
+                return Ok(stored.access_token);
+            }
+            // The refresh is its own task: a caller whose deadline passes, or
+            // whose future is dropped, stops waiting without cancelling a
+            // refresh other callers share.
+            let core = self.clone();
+            let owned = scheme.to_owned();
+            let generation = begun.generation;
+            let refresh = async move {
+                core.refresh_flight(&owned, force, generation, token_epoch)
+                    .await
+            };
+            let refreshed = match crate::verify::detached(refresh).await {
+                Ok(result) => result?,
+                Err(crate::verify::Abandoned::Expired) => {
+                    return Err(TokenFailure::new(format!(
+                        "The operation deadline expired while refreshing the OAuth2 token for {scheme}."
+                    )));
+                }
+                Err(crate::verify::Abandoned::Stopped) => {
+                    return Err(TokenFailure::new(format!(
+                        "The OAuth2 token refresh for {scheme} stopped before it finished; call again."
+                    )));
+                }
+            };
+            if let Some(token) = refreshed
+                && self.same_login(scheme, begun) == Some(token_epoch.saturating_add(1))
+            {
+                return Ok(token);
+            }
+            self.reread(scheme, begun)?;
         }
     }
 
     /// One caller's turn at the single flight of `scheme`: wait for the
-    /// gate, then use a token another caller refreshed meanwhile or refresh.
+    /// gate, then refresh, unless the token of `token_epoch` was replaced
+    /// meanwhile (`None`).
     async fn refresh_flight(
         &self,
         scheme: &str,
         force: bool,
-        authorization_generation: u64,
+        generation: u64,
         token_epoch: u64,
-    ) -> Result<String, TokenFailure> {
-        let missing = || missing_token(scheme);
-        let gate = self.gate(scheme, authorization_generation, token_epoch)?;
-        let seen = gate.generation.load(Ordering::SeqCst);
-        let _held = gate.lock.lock().await;
-        if !lock(&self.inner.oauth_authorization).active(scheme, authorization_generation) {
-            return Err(TokenFailure::new("OAuth session changed; authorize again."));
+    ) -> Result<Option<String>, TokenFailure> {
+        let gate = self.gate(scheme, generation, token_epoch)?;
+        let _held = gate.lock().await;
+        if !self.authorization_epoch_current(scheme, generation, token_epoch) {
+            return Ok(None);
         }
-        if gate.generation.load(Ordering::SeqCst) != seen {
-            if !self.authorization_epoch_current(
-                scheme,
-                authorization_generation,
-                gate.token_epoch.load(Ordering::SeqCst),
-            ) {
-                return Err(TokenFailure::new("OAuth session changed; authorize again."));
-            }
-            // Another caller refreshed while this one waited.
-            return self
-                .read_token(scheme)
-                .map(|t| t.access_token)
-                .ok_or_else(missing);
+        let (current, read_epoch) = self.read_token(scheme, &mut self.acquisition(scheme))?;
+        if read_epoch != token_epoch {
+            return Ok(None);
         }
-        if !self.authorization_epoch_current(scheme, authorization_generation, token_epoch) {
-            return Err(TokenFailure::new("OAuth session changed; authorize again."));
-        }
-        let current = self.read_token(scheme).ok_or_else(missing)?;
-        let token = self
-            .refresh_stored(
-                scheme,
-                &current,
-                force,
-                authorization_generation,
-                token_epoch,
-            )
-            .await?;
-        gate.token_epoch
-            .store(token_epoch.saturating_add(1), Ordering::SeqCst);
-        gate.generation.fetch_add(1, Ordering::SeqCst);
-        Ok(token)
+        let current = current.ok_or_else(|| missing_token(scheme))?;
+        self.refresh_stored(scheme, &current, force, generation, token_epoch)
+            .await
+            .map(Some)
     }
 
     /// Force a refresh after a 401, when the stored token has a refresh
@@ -555,13 +588,14 @@ impl ClientCore {
         scheme: &str,
         rejected: &str,
     ) -> Option<String> {
-        let stored = self.read_token(scheme)?;
+        let mut begun = self.acquisition(scheme);
+        let stored = self.read_token(scheme, &mut begun).ok()?.0?;
         // Another call already replaced the rejected token.
         if stored.access_token != rejected {
             return Some(stored.access_token);
         }
         stored.refresh_token.as_ref()?;
-        self.stored_token(scheme, true).await.ok()
+        self.acquire_token(scheme, true, &mut begun).await.ok()
     }
 
     async fn refresh_stored(
@@ -573,7 +607,7 @@ impl ClientCore {
         token_epoch: u64,
     ) -> Result<String, TokenFailure> {
         if !self.authorization_epoch_current(scheme, generation, token_epoch) {
-            return Err(TokenFailure::new("OAuth session changed; authorize again."));
+            return Err(session_changed());
         }
         if !self.inner.token_store.supports_fencing() {
             return Err(TokenFailure::new(
@@ -624,15 +658,10 @@ impl ClientCore {
                             && state.mutate_token(scheme).is_some()
                     })
                 {
-                    return Err(TokenFailure::new("OAuth session changed; authorize again."));
+                    return Err(session_changed());
                 }
-                if !self.authorization_epoch_current(
-                    scheme,
-                    generation,
-                    token_epoch.saturating_add(1),
-                ) {
-                    return Err(TokenFailure::new("OAuth session changed; authorize again."));
-                }
+                let mut state = lock(&self.inner.oauth_authorization);
+                *state.refreshes.entry(scheme.to_owned()).or_default() += 1;
                 Ok(access)
             }
             Err(failure) => {
@@ -736,7 +765,8 @@ impl ClientCore {
                 message: format!(
                     "The OAuth2 token endpoint for {scheme} answered HTTP {status}{named}; check the code or refresh token, client credentials and redirect URI."
                 ),
-                rejected: (400..500).contains(&status),
+                // A timeout or a rate limit says nothing about the grant.
+                rejected: (400..500).contains(&status) && !matches!(status, 408 | 425 | 429),
             });
         }
         let access = match get_path_str(value, "access_token") {
@@ -1021,6 +1051,7 @@ impl OAuthFlow {
                     return false;
                 }
                 committed_epoch.set(state.mutate_token(&self.scheme));
+                *state.logins.entry(self.scheme.clone()).or_default() += 1;
                 committed_epoch.get().is_some()
             })
         {
@@ -1162,11 +1193,16 @@ impl OAuthFlow {
     /// Refresh the stored token now. Calls refresh on their own when it expires.
     pub async fn refresh(&self) -> Result<TokenInfo, Error> {
         let operation = self.operation("refresh");
+        let mut begun = self.core.acquisition(&self.scheme);
         self.core
-            .stored_token_inner(&self.scheme, true)
+            .acquire_token(&self.scheme, true, &mut begun)
             .await
             .map_err(|f| ClientCore::oauth_error(&operation, f.message))?;
-        match self.core.read_token(&self.scheme) {
+        let (stored, _) = self
+            .core
+            .read_token(&self.scheme, &mut begun)
+            .map_err(|f| ClientCore::oauth_error(&operation, f.message))?;
+        match stored {
             Some(stored) => Ok(info(&self.scheme, &stored)),
             None => Err(ClientCore::oauth_error(
                 &operation,

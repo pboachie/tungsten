@@ -65,7 +65,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 Incoming webhooks: `verify_webhook` accepts a body of at most 1 MiB by default
 (`max_body_bytes`) and a signature header of at most 8192 characters, rejects a signed
@@ -76,13 +76,14 @@ are ignored). A payload whose arrays and objects nest more than 100 levels deep
 surrogate or a number outside the double range. A `str` body or secret is encoded as UTF-8 with each lone surrogate as
 U+FFFD, as TypeScript does. `claim` must be synchronous: an `async def` claim, or one
 returning an awaitable, raises `TypeError`. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. An event without an
+`id` is claimed as `<t>.<lowercase hex SHA-256 of the body>`.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
 through it.
 
-In unreleased 0.2.0, `ClientCore.export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
+`ClientCore.export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
 export: every page carries a sealed `checkpoint` token and a `complete` flag.
 Persist the token only after the page's items are committed to your sink, and
 pass it back as `checkpoint["resume"]` after a restart to continue with the next page. A
@@ -111,7 +112,7 @@ runtime is not guaranteed to resume in another. `describe_checkpoint(token)` ret
 operation, style, state, page count and issue time without the cursor, for
 logs and support bundles.
 
-In unreleased 0.2.0, `deadline_ms` (on `ClientOptions` or `CallOptions`) sets a total
+`deadline_ms` (on `ClientOptions` or `CallOptions`) sets a total
 deadline for one logical call, separate from the per-attempt `timeout_ms`. It is
 measured on a monotonic clock and covers authentication, idempotency-key
 reservation, every attempt (each one's `timeout_ms` is cut to the time left),
@@ -120,7 +121,8 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 restart it. No attempt starts after it expires: the call fails with `code`
 `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once, or the earlier `OUTCOME_UNKNOWN` of a
+mutation one of whose attempts was lost. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout_ms`). Token
 sources, stores and request hooks are not cancelled at the deadline, only no
 longer waited for (on `ClientCore` they run on a bounded worker pool, as for
@@ -128,7 +130,7 @@ longer waited for (on `ClientCore` they run on a bounded worker pool, as for
 injected transport that blocks without honouring the request's timeouts can
 delay the result past the deadline on `ClientCore`. Default: no total deadline.
 
-In unreleased 0.2.0, a whole binary request body also takes an `UploadSource`:
+A whole binary request body also takes an `UploadSource`:
 `UploadSource.one_shot(chunks, length=..., sha256=...)` (an iterator of bytes, or an
 async iterator on `AsyncClientCore`, read at most once) or
 `UploadSource.recreatable(lambda: chunks, ...)` (opened again for every attempt). A
@@ -141,7 +143,7 @@ Operations whose idempotency key or confirmation depends on the body require
 `sha256`, which is also the `content_hash` key. Sources are refused inside JSON, form
 and multipart bodies. Ranged or resumable uploads are not supported.
 
-In unreleased 0.2.0, `download(op, args, {"max_bytes": ..., "on_progress": ...})` streams a
+`download(op, args, {"max_bytes": ..., "on_progress": ...})` streams a
 2xx body instead of buffering it: read the returned `Download` (`AsyncDownload` on
 `AsyncClientCore`) with `read()`, iteration, or `write_to(sink)`, which calls the sink (and
 awaits what it returns, on the async core) before the next read. The body is bounded by
@@ -150,7 +152,8 @@ awaits what it returns, on the async core) before the next read. The body is bou
 between chunks (`STREAM_IDLE`) and by `deadline_ms` (`DEADLINE_EXCEEDED`).
 `max_response_bytes` applies only to error bodies of a download. A body shorter than its
 `Content-Length`, a lost connection, `close()` or a sink that raises (`SINK_FAILED`) ends it
-with an `Err`; for a mutation the failure says the call took effect. The connection and its
+with an `Err` (the length of a compressed body is not compared, and `content_length` is
+then `None`); for a mutation the failure says the call took effect. The connection and its
 scheduler capacity are held until the body ends, fails or is closed (both handles are
 context managers). A download is never retried once its answer arrived and never resumed.
 `save_to(path, overwrite=False)` writes a download to a file the caller chose: an
@@ -160,7 +163,8 @@ untouched. An existing `path` fails before any byte is read (`DESTINATION_EXISTS
 unless `overwrite` is set. The parent directory must exist; the async core writes in
 a worker thread.
 `Download.filename` is the `Content-Disposition` name reduced to a base name without
-directory parts or control characters; it never chooses a destination.
+directory parts or control characters, with every `:` replaced by `_`; it never chooses a
+destination.
 
 Stream `collect(max_bytes=..., max_ms=...)` accepts optional byte and time budgets. An
 unset budget defaults to 4 MiB or 60 seconds. The byte count uses UTF-8
@@ -169,7 +173,7 @@ and returns a nonretryable error with only the admitted events as `partial`.
 Calling `collect()` with no arguments uses both defaults; pass larger finite budgets, or
 iterate / `reduce` / `on` for long or large streams.
 
-In unreleased 0.2.0, schema `minLength` and `maxLength` count Unicode code points, as
+Schema `minLength` and `maxLength` count Unicode code points, as
 JSON Schema does: an emoji outside the Basic Multilingual Plane is one character, and a
 lone surrogate counts as one. A schema `pattern` that Python's `re` cannot compile is not
 enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` diagnostic
@@ -182,7 +186,7 @@ Untagged unions keep unchecked-pattern notes from the first variant that
 accepts the value, including nested paths. Rejected variants do not contribute
 speculative notes, including when every variant rejects the value.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.max_response_bytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -198,16 +202,18 @@ Overflow closes the owned body and returns `UNEXPECTED_RESPONSE`, code
 inspect API state before retrying. The cap is separate from OAuth token-response
 and successful SSE event/collection budgets.
 
-The default HTTP stack supplies decoded bytes when it decompresses a response.
-The cap limits accepted body bytes; parsers, copies and HTTP decoders can allocate
-more. Custom transports must stream nonempty bodies and honor cancellation;
+The default HTTP stack asks for `gzip` and `deflate` and supplies decoded bytes. An
+answer with more than one content coding, or with `br` or `zstd` when the request's
+own `Accept-Encoding` did not name it, is refused unread as `RESPONSE_TOO_LARGE`,
+with a message that names the coding: such a body can expand far past the cap before it is counted. The cap limits accepted
+body bytes; parsers, copies and the decoder of a single coding can allocate more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 
 Default idempotency and OAuth token state are in memory. A
 `FileIdempotencyStore` is available for durable idempotency keys; it does not
 store OAuth tokens. Applications own persistence, permissions and lifecycle.
 
-In unreleased 0.2.0, a client can bound its outbound requests with an opt-in
+A client can bound its outbound requests with an opt-in
 request scheduler (`ClientOptions.scheduler`, a `RequestScheduler` or `SchedulerOptions`). Without one, every call is sent at
 once, as before. With one, each scope (the client's `tenant` plus the request
 origin, or the tenant alone with scope `"scheduler"`) allows at most `max_active`
@@ -232,7 +238,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retry_ratio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retry_reserve` (default 10), gains `retry_ratio`
 per call (up to `retry_reserve` + 100 × `retry_ratio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `max_active_total` and `max_streams_total` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `max_active` and `max_streams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one
@@ -248,7 +255,7 @@ secret and few distinct values; nothing is buffered, and an observer's
 exception or panic is ignored. Read `stats()` for current counts.
 See the [bulk-sync example](https://github.com/pboachie/tungsten/tree/main/examples/bulk-sync).
 
-In unreleased 0.2.0, a client can report local telemetry for `call()` (sync and async) to an
+A client can report local telemetry for `call()` (sync and async) to an
 opt-in observer (`ClientOptions.telemetry`, a callable or an object with `on_event`). It is off by default and the runtime never sends
 telemetry anywhere. Each operation gets a `call_id`; events (`schema_version`
 1) mark `operation.start`/`operation.end`, `attempt.start`/`attempt.end` per
@@ -260,7 +267,10 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 `outcome_unknown` when a mutation may have taken effect. Events hold only the
 API name, operation id, enumerated values, HTTP status codes, attempt numbers
 and durations: never URLs, headers, bodies, argument values, credentials,
-confirmation tokens, tenant labels or error text. The observer is called
+confirmation tokens, tenant labels or error text. The end of a `call` operation also
+carries `response_bytes`, the decoded bytes read of the buffered body the result
+describes, also when it was refused or cut off (`None` on every other event, and when
+the result describes no response). The observer is called
 synchronously and never awaited; one that raises never changes the call.
 `MemoryTelemetryCollector` (thread-safe) keeps the newest events up to a capacity (default 1024, at most
 65536) and counts the ones it dropped. `preview()`, `pages()` and `poll()` are reported as
@@ -284,7 +294,8 @@ runtime has no OpenTelemetry dependency, and sets error status only when
 
 No runtime ships a file-backed OAuth token store. Provide an application-owned
 token-store implementation when tokens must survive process restarts; protect
-stored credentials and avoid logging them. Registry publication and package
+stored credentials and avoid logging them. The INFO line `httpx` logs for each request
+shows this runtime's requests with credentials in the URL redacted. Registry publication and package
 availability are separate from building this source checkout.
 
 ## License
@@ -340,13 +351,21 @@ select the last successful token-store commit; an old refresh cannot replace it,
 even if the provider reissues identical token strings. External/low-level store
 writes bypass the managed epoch; log out and begin a new managed session when
 replacing credentials outside these helpers. Refresh flights are keyed by epoch
-and limited to 32 owned jobs, retained until settlement.
+and limited to 32 owned jobs, retained until settlement. A call that another
+call's refresh overtakes reads the store again and uses the refreshed token; a
+logout or a new login refuses it.
 
 Code/refresh token responses default to 65,536 decoded bytes. Set the separate
 positive safe-integer `ClientOptions.max_oauth_token_response_bytes` for a
-provider requiring larger tokens. This does not bound JSON heap usage, arbitrary
-custom-store latency, or client-credentials responses. Ordinary call response
+provider requiring larger tokens. This does not bound JSON heap usage or arbitrary
+custom-store latency. Client-credentials token responses have a fixed limit of
+1,048,576 decoded bytes; a larger one fails with `AUTH_FAILED`. Ordinary call response
 limits are independent; provider acceptance needs application verification.
+
+A refresh the token endpoint answers with 408, 425 or 429 keeps the stored tokens, so a
+later call can try again; another 4xx deletes them. An API's 401 drops the cached
+client-credentials token that was sent, so the next call fetches a new one; the failed
+call is not sent again.
 
 Legacy applications can explicitly use `low_level_authorization_url` and
 `low_level_exchange_code` while independently owning PKCE, CSRF, callback and

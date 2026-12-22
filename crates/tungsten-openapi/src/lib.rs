@@ -39,6 +39,7 @@ use tungsten_core::{Diagnostics, Digest, SourceId, SourceMap, Span};
 pub use graph::{RefGraph, is_named_schema};
 pub use jsonpath::overlay_target;
 pub use load::{load, load_str};
+pub use refs::local_pointer;
 pub use source::{CancellationToken, SourceProvider};
 pub use v32::{TEXT_EVENT_DATA, custom_method_problem, response_item_schema};
 

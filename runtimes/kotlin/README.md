@@ -70,10 +70,10 @@ Compatibility helpers retain application-owned custom-scheme policy.
 
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
-wildcards); a file part's own media type wins. The entry's `headers` are not
-sent (the TypeScript, Python and Rust runtimes send those with a fixed
-value), and neither is positional or nested multipart encoding. Unreleased
-0.2.0 only.
+wildcards); a file part's own media type wins. Of the entry's `headers`, only
+those whose schema fixes one value (`const` or a one-value `enum`) are sent,
+on every part of the field; others are not, and neither is positional or
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -94,7 +94,7 @@ applies. Transport, retries, validation and diagnostics are the Java runtime's.
   the same name) to change it; overflow returns `UNEXPECTED_RESPONSE`, code
   `RESPONSE_TOO_LARGE`. See the
   [Java limits](../java/README.md#limits) for the exact rules.
-- **Total deadline.** In unreleased 0.2.0, `deadline(...)` on the client or
+- **Total deadline.** `deadline(...)` on the client or
   call options builder bounds one logical call (a whole traversal, poll or
   macro) across authentication, retries and verification; expiry gives
   `DEADLINE_EXCEEDED`, and a mutation already sent `OUTCOME_UNKNOWN`. Pass a
@@ -103,8 +103,10 @@ applies. Transport, retries, validation and diagnostics are the Java runtime's.
   what blocking work is only checked when it returns, are the
   [Java runtime's](../java/README.md#limits).
 - **Strings.** `min_length` and `max_length` count Unicode code points, and a
-  `pattern` is a `java.util.regex` expression; a pattern Java cannot check is
-  accepted and reported as `PATTERN_UNCHECKED`. Both come from the Java runtime.
+  `pattern` is a `java.util.regex` expression, except that `$` matches only at
+  the end of the value, not before a final line terminator; a pattern Java
+  cannot check is accepted and reported as `PATTERN_UNCHECKED`. Both come from
+  the Java runtime.
 - **Platform.** JVM only, Java 17 bytecode; there is no Kotlin/Native
   or Kotlin/JS target. The build pins the Kotlin compiler in
   `build.gradle.kts`.

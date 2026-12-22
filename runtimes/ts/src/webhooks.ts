@@ -54,7 +54,8 @@ export interface VerifyWebhookOptions<T = unknown> {
    * Application-owned replay tracking, called only after the signature and
    * timestamp are verified. Return false when the key was already accepted;
    * the delivery is then rejected as `duplicate`. The key is the event's
-   * string `id` when present, otherwise `"<t>.<matched v1 signature>"`.
+   * string `id` when present, otherwise `"<t>.<sha256(body) hex>"`, which
+   * does not depend on which signature of a rotation matched.
    * The store owns bounds and expiry (keep keys at least for the tolerance).
    */
   claim?: (key: string) => boolean | Promise<boolean>;
@@ -223,17 +224,17 @@ export async function verifyWebhook<T = unknown>(options: VerifyWebhookOptions<T
   const parsed = parseHeader(header);
   if (typeof parsed === "string") return reject("signature_malformed", parsed);
   const signed = concat(`${parsed.timestamp}.`, body);
-  let matched: Uint8Array | null = null;
+  let matched = false;
   for (const secret of secrets) {
     const key = await hmacKey(secret);
     for (const signature of parsed.signatures) {
       // WebCrypto's verify compares in constant time.
-      if (matched === null && (await crypto.subtle.verify("HMAC", key, signature as Uint8Array<ArrayBuffer>, signed))) {
-        matched = signature;
+      if (!matched && (await crypto.subtle.verify("HMAC", key, signature as Uint8Array<ArrayBuffer>, signed))) {
+        matched = true;
       }
     }
   }
-  if (matched === null) return reject("signature_mismatch", "no signature matches a configured secret");
+  if (!matched) return reject("signature_mismatch", "no signature matches a configured secret");
   const timestamp = Number(parsed.timestamp);
   const now = options.now ?? Math.floor(Date.now() / 1000);
   if (Math.abs(now - timestamp) > tolerance) {
@@ -257,7 +258,8 @@ export async function verifyWebhook<T = unknown>(options: VerifyWebhookOptions<T
     }
   }
   if (options.claim !== undefined) {
-    const claimed = await options.claim(id ?? `${parsed.timestamp}.${toHex(matched)}`);
+    const digest = await crypto.subtle.digest("SHA-256", concat("", body));
+    const claimed = await options.claim(id ?? `${parsed.timestamp}.${toHex(new Uint8Array(digest))}`);
     if (!claimed) return reject("duplicate", "the delivery was already accepted");
   }
   return { ok: true, event: event as T, timestamp, type, id };

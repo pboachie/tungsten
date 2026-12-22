@@ -192,8 +192,10 @@ func (b *oauthBudget) scopes(values []string) ([]string, bool) {
 type oauthVersion struct{ generation, epoch uint64 }
 type oauthSession struct {
 	generation, epoch uint64
-	loggingOut        int
-	closed            bool
+	// logins counts committed code exchanges: a refresh moves only epoch.
+	logins     uint64
+	loggingOut int
+	closed     bool
 }
 type oauthState struct {
 	mu        sync.Mutex
@@ -569,6 +571,7 @@ func (f *OAuthFlow) ExchangeCode(ctx context.Context, in ExchangeCodeParams) (To
 				return false
 			}
 			epoch, ok := c.oauthMutateLocked(f.scheme)
+			c.oauthSessionLocked(f.scheme).logins++
 			committed = oauthVersion{p.generation, epoch}
 			return ok
 		})

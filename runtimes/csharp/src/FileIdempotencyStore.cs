@@ -190,6 +190,11 @@ public sealed class FileIdempotencyStore : IAtomicIdempotencyStore
         catch (InvalidOperationException) { return ""; }
     }
 
+    /// <summary>Whether creating the file failed because it existed: EEXIST, or
+    /// ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS on Windows.</summary>
+    private static bool Exists(IOException error) =>
+        error.HResult is 17 or unchecked((int)0x80070050) or unchecked((int)0x800700B7);
+
     private static string Acquire(string lease)
     {
         string token = Token();
@@ -215,9 +220,10 @@ public sealed class FileIdempotencyStore : IAtomicIdempotencyStore
                 }
                 return token;
             }
-            catch (IOException) when (!created && File.Exists(lease))
+            catch (IOException error) when (!created && (Exists(error) || File.Exists(lease)))
             {
-                // A busy, incomplete or abandoned lease is never reclaimed.
+                // A busy, incomplete or abandoned lease is never reclaimed. One
+                // that existed and is gone by now was released: try again.
             }
             catch
             {

@@ -2,16 +2,16 @@
 //! The gem's code besides the models: the entry file, the resources, the
 //! client, the macros, the dispatch table and the descriptor document.
 
-use tungsten_emit::Writer;
 use tungsten_emit::sdk::descriptors::{op_summary, safety_str};
 use tungsten_emit::sdk::{
     ArgPlan, ArgSource, ClientPlan, DocumentOptions, MemberKind, MemberPlan, OpPlan, SuccessPlan,
     document_value,
 };
+use tungsten_emit::{Writer, one_line};
 use tungsten_ir::{Presence, Safety};
 
 use crate::context::Gen;
-use crate::rb::{comment, one_line, str_lit};
+use crate::rb::{comment, str_lit};
 
 /// Every file of this module.
 pub fn files(g: &Gen<'_, '_>) -> Vec<(String, String)> {

@@ -74,7 +74,7 @@ grant an exception. Anonymous HTTP requests remain supported.
 
 ## Managed OAuth authorization
 
-In unreleased 0.2.0, `OAuthFlow.authorizationUrl` returns a managed
+`OAuthFlow.authorizationUrl` returns a managed
 `Result<AuthorizationAttempt>` synchronously. Configure the scheme with
 `Credential.authorizationCode(clientId: ..., redirectUri: ...)`, qualify the
 provider's S256 support and pin an issuer defense. Public clients omit
@@ -178,10 +178,10 @@ each supported platform, including Windows and WSL.
 
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
-wildcards); a file part's own media type wins. The entry's `headers` are not
-sent (the TypeScript, Python and Rust runtimes send those with a fixed
-value), and neither is positional or nested multipart encoding. Unreleased
-0.2.0 only.
+wildcards); a file part's own media type wins. Of the entry's `headers`, only
+those whose schema fixes one value (`const` or a one-value `enum`) are sent,
+on every part of the field; others are not, and neither is positional or
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -192,7 +192,7 @@ object whose tag is missing, not a string or claimed by no other variant as the
 default variant; its own field types then apply. Without `defaultMapping`
 such an object is refused. A value that is not an object is always refused.
 
-In unreleased 0.2.0, `deadline` (a `Duration` on `ClientOptions` or `CallOptions`) sets a total
+`deadline` (a `Duration` on `ClientOptions` or `CallOptions`) sets a total
 deadline for one logical call, separate from the per-attempt `timeout`. It is measured on a
 monotonic clock and covers authentication, idempotency-key reservation, every attempt (each one's
 `timeout` is cut to the time left), retry waits, response bodies and verification; for `pages`,
@@ -216,11 +216,13 @@ traversal and temporary allocations remain cooperative and are not a whole-heap
 or whole-descriptor bound.
 Authorization-code and refresh responses default to 64 KiB. Set
 `ClientOptions.maxOAuthTokenResponseBytes` to a positive integer up to 1 MiB for
-larger providers. This does not change the separate client-credentials response
-budget. Custom stored token strings are independently bounded by that response
+larger providers. A client-credentials token response has a fixed limit of 1 MiB
+(1,048,576 bytes); a larger one fails with `AUTH_FAILED`. A 401 to a request sent
+with a cached client-credentials token drops that token, so the next call fetches
+a new one; the refused request is not sent again. Custom stored token strings are independently bounded by that response
 cap; limits bound accepted data rather than total parser/HTTP/runtime heap usage.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.maxResponseBytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -256,8 +258,8 @@ of event JSON and runs at most `maxCollect` (60 s); a dropped stream reconnects
   a file-backed OAuth token store.
 - The default idempotency store is process-local (`MemoryIdempotencyStore`);
   `FileIdempotencyStore` (see Durable automatic keys) is the durable one.
-- `tungsten_runtime` is not published on pub.dev. Use the path dependency in
-  Install from source.
+- `tungsten_runtime` is published on pub.dev from 0.2.0. For an earlier version,
+  use the path dependency in Install from source.
 
 ### Schema features and fallback types
 

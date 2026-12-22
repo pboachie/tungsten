@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -14,7 +15,7 @@ use crate::classify::{CallContext, OutcomeCheck, UnknownFields, is_mutation, out
 use crate::client::ClientCore;
 use crate::envelope::{Diag, scrub_diagnostic};
 use crate::idempotency::has_replay_protection;
-use crate::prepare::{Purpose, fail};
+use crate::prepare::{Detached, Lost, Prepared, Purpose, fail};
 use crate::sse::{SseEvent, SseParser, Utf8Decoder};
 use crate::transport::{BodyRead, EventBody};
 use crate::types::{
@@ -84,6 +85,9 @@ struct Open {
     decoder: Utf8Decoder,
     queue: VecDeque<SseEvent>,
     ended: bool,
+    /// The connection failed; kept for a `next` that is dropped while it
+    /// reconnects, as the body cannot be read again.
+    dropped: Option<Dropped>,
     /// The parser stopped at an event over the size limit; the events queued
     /// before it are delivered first.
     oversize: bool,
@@ -105,10 +109,21 @@ struct Open {
     /// The connection is new: events whose id was delivered are skipped until
     /// the first one that is not.
     replaying: bool,
-    /// The request this stream was opened with and its options, resent as is
-    /// (with `Last-Event-ID`) on a reconnect.
-    request: Option<crate::prepare::Detached>,
-    opts: CallOptions,
+}
+
+/// A prepared request while it is sent: it goes back to the stream's `slot`
+/// when that ends, also when the `next` that sent it is dropped.
+struct Kept<'a> {
+    slot: &'a mut Option<Detached>,
+    prepared: Option<Prepared<'a>>,
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            *self.slot = Some(prepared.detach());
+        }
+    }
 }
 
 /// Why a connection ended without finishing the stream.
@@ -141,6 +156,9 @@ pub struct EventStream {
     args: Value,
     opts: CallOptions,
     state: State,
+    /// The request, prepared once and sent again as is by a reconnect (with
+    /// `Last-Event-ID`) or by a `next` after one that was dropped.
+    request: Option<Detached>,
     /// Bounds connecting and each reconnect, not an open stream.
     deadline: Option<std::time::Instant>,
     /// The stream's telemetry, started by the first `next`; reports it
@@ -173,14 +191,21 @@ impl EventStream {
             args,
             opts,
             state: State::Idle,
+            request: None,
             deadline,
             telemetry: crate::telemetry::Traversal::default(),
         }
     }
 
     /// The next event, the final error, or `None` at the end of the stream.
-    /// Dropping the returned future before it completes loses nothing: the
-    /// state only changes once an await has finished.
+    ///
+    /// Dropping the returned future before it completes (a timeout or a
+    /// `select!` around it) loses no event. When that happens while the request
+    /// is being sent, the next call sends the same request again, with the same
+    /// idempotency key, except a mutation without replay protection that may
+    /// have reached the server: it is never repeated, and the next call returns
+    /// `OUTCOME_UNKNOWN` and finishes the stream. To wait for a slow answer
+    /// without giving it up, keep one future and poll it again.
     pub async fn next(&mut self) -> Option<StreamResult<Value>> {
         let span = self
             .telemetry
@@ -202,10 +227,16 @@ impl EventStream {
             match &mut self.state {
                 State::Done => return None,
                 State::Idle => {
-                    match self
-                        .core
-                        .open_stream(&self.op, &self.spec, &self.args, &self.opts, None)
-                        .await
+                    // Boxed (as the reconnect below): sending is a large
+                    // future, reading the next event a small one.
+                    match Box::pin(self.core.open_stream(
+                        &self.op,
+                        &self.spec,
+                        &self.args,
+                        &self.opts,
+                        &mut self.request,
+                    ))
+                    .await
                     {
                         Ok(open) => self.state = State::Open(Box::new(open)),
                         Err(error) => {
@@ -234,7 +265,9 @@ impl EventStream {
                         self.state = State::Done;
                         return Some(Err(error));
                     }
-                    let dropped = if open.ended {
+                    let dropped = if let Some(dropped) = open.dropped {
+                        dropped
+                    } else if open.ended {
                         // A stream that names its terminal event has not finished without it.
                         if self.spec.done.is_none() {
                             self.state = State::Done;
@@ -268,6 +301,7 @@ impl EventStream {
                             BodyRead::Lost => Dropped::Lost,
                         }
                     };
+                    open.dropped = Some(dropped);
                     if !self.core.may_reconnect(open) {
                         // Without reconnects a clean end stays a clean end.
                         let clean = dropped == Dropped::EarlyEnd && open.reconnects == 0;
@@ -275,10 +309,15 @@ impl EventStream {
                         self.state = State::Done;
                         return if clean { None } else { Some(Err(error)) };
                     }
-                    match self
-                        .core
-                        .reconnect(&self.op, &self.spec, &self.args, &self.opts, open)
-                        .await
+                    match Box::pin(self.core.reconnect(
+                        &self.op,
+                        &self.spec,
+                        &self.args,
+                        &self.opts,
+                        &mut self.request,
+                        (open, dropped),
+                    ))
+                    .await
                     {
                         Ok(fresh) => **open = fresh,
                         Err(error) => {
@@ -687,14 +726,31 @@ impl ClientCore {
         EventStream::new(self.clone(), op, spec, args, opts)
     }
 
+    /// Send a stream request, prepared unless `request` holds it already.
     async fn open_stream(
         &self,
         op: &OperationDescriptor,
         spec: &StreamDescriptor,
         args: &Value,
         opts: &CallOptions,
-        resume_from: Option<&str>,
+        request: &mut Option<Detached>,
     ) -> std::result::Result<Open, Error> {
+        let prepared = self.stream_request(op, spec, args, opts, request).await?;
+        self.start_stream(op, prepared, opts, request).await
+    }
+
+    /// The request of a stream: the one in `request`, else prepared.
+    async fn stream_request<'a>(
+        &self,
+        op: &'a OperationDescriptor,
+        spec: &StreamDescriptor,
+        args: &Value,
+        opts: &CallOptions,
+        request: &mut Option<Detached>,
+    ) -> std::result::Result<Prepared<'a>, Error> {
+        if let Some(request) = request.take() {
+            return Ok(request.attach(op));
+        }
         let mut opts = opts.clone();
         let mut headers = BTreeMap::new();
         let mut accept = String::new();
@@ -709,27 +765,29 @@ impl ClientCore {
             }
         }
         headers.insert("Accept".to_owned(), merge_accept(&accept));
-        if let Some(id) = resume_from {
-            headers.retain(|name, _| !name.eq_ignore_ascii_case("last-event-id"));
-            headers.insert("Last-Event-ID".to_owned(), id.to_owned());
-        }
         opts.headers = headers;
         let args = with_stream_flag(op, spec, args);
-        let prepared = self
-            .prepare(op, &args, &opts, Purpose::Call, None, None)
-            .await?;
-        self.start_stream(op, prepared, opts).await
+        self.prepare(op, &args, &opts, Purpose::Call, None, None)
+            .await
     }
 
-    /// Send a prepared stream request and open its event stream.
+    /// Send a prepared stream request and open its event stream; the request
+    /// is left in `request`.
     async fn start_stream(
         &self,
         op: &OperationDescriptor,
-        prepared: crate::prepare::Prepared<'_>,
-        opts: CallOptions,
+        prepared: Prepared<'_>,
+        opts: &CallOptions,
+        request: &mut Option<Detached>,
     ) -> std::result::Result<Open, Error> {
+        let mut kept = Kept {
+            slot: request,
+            prepared: None,
+        };
+        let prepared = &*kept.prepared.insert(prepared);
+        self.resume_dropped(prepared)?;
         let start = match self
-            .send_with(&prepared, &opts, crate::send::Handover::Events, None)
+            .send_with(prepared, opts, crate::send::Handover::Events, None)
             .await?
         {
             Sent::Stream(start) => start,
@@ -767,12 +825,15 @@ impl ClientCore {
             None
         };
         let repeatable = !mutation || has_replay_protection(op, prepared.key.as_deref());
+        // The stream carries the outcome from here on.
+        prepared.unsettled.store(0, Ordering::Relaxed);
         Ok(Open {
             body: start.body,
             parser: SseParser::with_max_event_bytes(self.inner.max_event_bytes),
             decoder: Utf8Decoder::new(),
             queue: VecDeque::new(),
             ended: false,
+            dropped: None,
             oversize: false,
             meta: start.meta,
             count: 0,
@@ -780,15 +841,13 @@ impl ClientCore {
             key_header: prepared.key_header.clone(),
             check,
             secrets: prepared.secrets.clone(),
-            timeout: self.timeout(&opts),
+            timeout: self.timeout(opts),
             repeatable,
             reconnects: 0,
             last_id: None,
             last_retry: None,
             delivered: HashSet::new(),
             replaying: false,
-            request: Some(prepared.detach()),
-            opts,
         })
     }
 
@@ -814,27 +873,29 @@ impl ClientCore {
         spec: &StreamDescriptor,
         args: &Value,
         opts: &CallOptions,
-        old: &mut Open,
+        request: &mut Option<Detached>,
+        (old, dropped): (&mut Open, Dropped),
     ) -> std::result::Result<Open, Error> {
+        // The server accepted the mutation, so a reconnect that is never
+        // sent leaves its outcome unknown.
+        let cut = is_mutation(op).then(|| self.interrupted(op, old, Some(dropped)));
         let cap = self.inner.reconnect_max.as_secs_f64() * 1000.0;
         let ceiling = (old.last_retry.unwrap_or(DEFAULT_RECONNECT_MS) as f64).min(cap);
         let wait = ceiling - self.random() * 0.25 * ceiling;
         tokio::time::sleep(crate::util::duration_from_ms(wait)).await;
         // Resend the request the stream was opened with (auth included), as
         // the TypeScript and Python runtimes do, rather than preparing it anew.
-        let mut fresh = match old.request.take() {
-            Some(request) => {
-                let mut prepared = request.attach(op);
-                if let Some(id) = old.last_id.as_deref() {
-                    prepared.headers.set("Last-Event-ID", id, false);
-                }
-                self.start_stream(op, prepared, old.opts.clone()).await?
-            }
-            None => {
-                self.open_stream(op, spec, args, opts, old.last_id.as_deref())
-                    .await?
-            }
+        let mut prepared = match self.stream_request(op, spec, args, opts, request).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(cut.unwrap_or(error)),
         };
+        if let Some(error) = cut {
+            *crate::idempotency::lock(&prepared.lost) = Some(Lost { error, read: None });
+        }
+        if let Some(id) = old.last_id.as_deref() {
+            prepared.headers.set("Last-Event-ID", id, false);
+        }
+        let mut fresh = self.start_stream(op, prepared, opts, request).await?;
         fresh.count = old.count;
         fresh.reconnects = old.reconnects + 1;
         fresh.last_id.clone_from(&old.last_id);

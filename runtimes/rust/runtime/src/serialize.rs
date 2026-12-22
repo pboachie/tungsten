@@ -435,6 +435,56 @@ fn form_pairs(value: &Value, parameter: &str) -> Result<Vec<(String, String)>, S
     Ok(out)
 }
 
+/// A form or multipart value as previews redact it: objects and arrays keep
+/// their structure, so that redaction reaches inside them; anything else is
+/// its text.
+fn structured(value: &Value) -> Value {
+    match value {
+        Value::Object(_) | Value::Array(_) => value.clone(),
+        other => Value::String(scalar(other)),
+    }
+}
+
+/// A form body before it is written, each field as the array of its values.
+fn form_values(map: &Map<String, Value>) -> Value {
+    let fields = entries(map).into_iter().filter_map(|(k, v)| {
+        let items: Vec<Value> = match v {
+            Value::Array(items) => items
+                .iter()
+                .filter(|i| !i.is_null())
+                .map(structured)
+                .collect(),
+            other => vec![structured(other)],
+        };
+        (!items.is_empty()).then(|| (k.clone(), Value::Array(items)))
+    });
+    Value::Object(fields.collect())
+}
+
+/// The rendering of [`form_values`] (redacted or not) as sent: each value as
+/// its text, a repeated field as an array in the order sent.
+fn form_display(values: &Value) -> Value {
+    let Value::Object(map) = values else {
+        return values.clone();
+    };
+    let fields = map.iter().map(|(k, v)| {
+        let shown = match v {
+            Value::Array(items) => {
+                let mut texts: Vec<Value> =
+                    items.iter().map(|i| Value::String(scalar(i))).collect();
+                if texts.len() == 1 {
+                    texts.remove(0)
+                } else {
+                    Value::Array(texts)
+                }
+            }
+            other => other.clone(),
+        };
+        (k.clone(), shown)
+    });
+    Value::Object(fields.collect())
+}
+
 fn binary_display(len: usize, media_type: &str) -> String {
     if media_type.is_empty() {
         format!("<{len} bytes>")
@@ -478,16 +528,14 @@ pub fn encode_body(
                 .map(|(k, v)| format!("{}={}", encode_form_component(k), encode_form_component(v)))
                 .collect::<Vec<_>>()
                 .join("&");
-            let mut raw = Map::new();
-            for (k, v) in &pairs {
-                raw.insert(k.clone(), Value::String(v.clone()));
-            }
-            let raw = Value::Object(raw);
+            // Redacted before objects become text, which would hide their
+            // fields from redaction.
+            let values = value.as_object().map_or(Value::Null, form_values);
             Ok(EncodedBody {
                 payload: Payload::Bytes(text.clone().into_bytes()),
                 content_type: Some(media_type.to_owned()),
-                display: redact_display(&raw),
-                raw,
+                display: form_display(&redact_display(&values)),
+                raw: form_display(&values),
                 hash_material: Some(text.into_bytes()),
             })
         }
@@ -581,7 +629,7 @@ pub fn encode_body(
                             headers: headers.clone(),
                             content,
                         });
-                        shown.push(Value::String(scalar(item)));
+                        shown.push(structured(item));
                     }
                 }
                 let shown_value = if v.is_array() {

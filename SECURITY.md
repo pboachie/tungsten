@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-tungsten is pre-1.0. Only the latest commit on `main` receives security fixes.
-Once releases are tagged, this table will list the supported release lines.
+tungsten is pre-1.0. Security fixes go to `main` and ship in the next release of
+the latest line. Older lines receive no fixes, so upgrade to stay covered.
 
 | Version | Supported |
 |---|---|
-| `main` (latest) | yes |
+| `main` and the latest release | yes |
 | anything older | no |
 
 ## Reporting a vulnerability

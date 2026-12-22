@@ -15,7 +15,7 @@ module Tungsten
       EMPTY = Encoded.new(empty: true, bytes: nil, parts: nil, content_type: nil, display: nil, hashed: nil)
 
       # One multipart part: `kind` :text, :json (a typed text part) or :file.
-      Part = Data.define(:name, :kind, :text, :data, :filename, :content_type)
+      Part = Data.define(:name, :kind, :text, :data, :filename, :content_type, :headers)
 
       module_function
 
@@ -225,6 +225,33 @@ module Tungsten
         out
       end
 
+      # The form fields that are sent, still structured, so that redaction
+      # reaches values inside objects and arrays.
+      def sent_form(value)
+        value.transform_values { |item| item.is_a?(Array) ? item.compact : item }.reject { |_, item| item.nil? || item == [] }
+      end
+
+      # Redacted form fields as shown: each value as text, a repeated key as an
+      # array of every value sent.
+      def shown_form(redacted)
+        return redacted unless redacted.is_a?(Hash)
+
+        redacted.transform_values do |item|
+          next scalar(item) unless item.is_a?(Array)
+
+          item.length == 1 ? scalar(item[0]) : item.map { |x| scalar(x) }
+        end
+      end
+
+      # Redacted multipart fields as shown: objects as they are, other values
+      # as text.
+      def shown_parts(redacted)
+        return redacted unless redacted.is_a?(Hash)
+
+        part = ->(x) { x.is_a?(Hash) ? x : scalar(x) }
+        redacted.transform_values { |item| item.is_a?(Array) ? item.map(&part) : part.call(item) }
+      end
+
       # Encode a body per its descriptor; a SerializationError when the value
       # does not fit. `redact` renders the shown body.
       def encode_body(desc, value, redact)
@@ -238,9 +265,9 @@ module Tungsten
           return pairs if pairs.is_a?(SerializationError)
 
           text = pairs.map { |k, v| "#{encode_form_component(k)}=#{encode_form_component(v)}" }.join("&")
-          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: redact.call(pairs.to_h),
+          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: shown_form(redact.call(sent_form(value))),
                       hashed: text.b)
-        when "multipart" then multipart(value, redact, desc.parts)
+        when "multipart" then multipart(value, redact, desc.parts, desc.part_headers)
         when "bytes"
           bin = Json.binary_of(value)
           data =
@@ -270,7 +297,7 @@ module Tungsten
         end
       end
 
-      def multipart(value, redact, declared_parts = {})
+      def multipart(value, redact, declared_parts = {}, declared_headers = {})
         unless value.is_a?(Hash)
           return SerializationError.new(parameter: "body", expected: "an object of multipart fields", value: value)
         end
@@ -284,6 +311,12 @@ module Tungsten
           shown = []
           declared = declared_parts[k.to_s]
           declared_json = !declared.nil? && Classify.json_media?(declared.split(";", 2).first.to_s.strip.downcase)
+          headers = part_headers(declared_headers[k.to_s] || [])
+          if headers.nil?
+            return SerializationError.new(parameter: "body", expected: "multipart part headers with valid names and values",
+                                          value: value)
+          end
+
           list.each do |x|
             bin = Json.binary_of(x)
             if !UNSET.equal?(bin)
@@ -297,24 +330,33 @@ module Tungsten
               content_type = content_type.dup.freeze
               shown << binary_display(bin.bytesize, bin.content_type || declared)
               parts << Part.new(name: k, kind: :file, text: nil, data: bin.data, filename: bin.filename || k,
-                                content_type: content_type)
+                                content_type: content_type, headers: headers)
             elsif x.is_a?(Hash)
               parts << Part.new(name: k, kind: :json, text: Json.text(x), data: nil, filename: nil,
-                                content_type: declared_json ? declared : "application/json")
+                                content_type: declared_json ? declared : "application/json", headers: headers)
               shown << x
             elsif declared
               parts << Part.new(name: k, kind: :json, text: declared_json ? Json.text(x) : scalar(x), data: nil,
-                                filename: nil, content_type: declared)
-              shown << scalar(x)
+                                filename: nil, content_type: declared, headers: headers)
+              shown << x
             else
-              parts << Part.new(name: k, kind: :text, text: scalar(x), data: nil, filename: nil, content_type: nil)
-              shown << scalar(x)
+              parts << Part.new(name: k, kind: :text, text: scalar(x), data: nil, filename: nil, content_type: nil,
+                                headers: headers)
+              shown << x
             end
           end
           display[k] = item.is_a?(Array) ? shown : shown.first
         end
-        Encoded.new(empty: false, bytes: nil, parts: parts, content_type: nil, display: redact.call(display),
+        Encoded.new(empty: false, bytes: nil, parts: parts, content_type: nil, display: shown_parts(redact.call(display)),
                     hashed: Json.canonical(value).b)
+      end
+
+      # The declared headers of one multipart field's parts; nil when one could
+      # not be written as a header line. Content-Disposition and Content-Type
+      # are the part's own and never come from here.
+      def part_headers(declared)
+        headers = declared.reject { |name, _| %w[content-disposition content-type].include?(name.downcase) }
+        headers if headers.all? { |name, value| valid_header_name?(name) && valid_header_value?(value) }
       end
 
       # The bytes of a multipart body and its content type.
@@ -323,16 +365,17 @@ module Tungsten
         out = +"".b
         quote = ->(s) { s.to_s.gsub("\\", "\\\\\\\\").gsub('"', '\\"').gsub("\r", "%0D").gsub("\n", "%0A") }
         parts.each do |p|
+          headers = "#{p.headers.map { |name, value| "#{name}: #{value}\r\n" }.join}\r\n".b
           out << "--#{boundary}\r\n".b
           case p.kind
           when :file
             out << %(Content-Disposition: form-data; name="#{quote.call(p.name)}"; filename="#{quote.call(p.filename)}"\r\n).b
-            out << "Content-Type: #{p.content_type}\r\n\r\n".b << p.data.b
+            out << "Content-Type: #{p.content_type}\r\n".b << headers << p.data.b
           when :json
             out << %(Content-Disposition: form-data; name="#{quote.call(p.name)}"\r\n).b
-            out << "Content-Type: #{p.content_type}\r\n\r\n".b << p.text.b
+            out << "Content-Type: #{p.content_type}\r\n".b << headers << p.text.b
           else
-            out << %(Content-Disposition: form-data; name="#{quote.call(p.name)}"\r\n\r\n).b << p.text.b
+            out << %(Content-Disposition: form-data; name="#{quote.call(p.name)}"\r\n).b << headers << p.text.b
           end
           out << "\r\n".b
         end

@@ -77,7 +77,7 @@ export class StreamBody {
       this.#timedOut = byDeadline ? "deadline" : "idle";
       this.#controller.abort();
       this.#cancelRead();
-    }, byDeadline ? Math.max(1, left) : this.#idleMs);
+    }, Math.min(MAX_TIMER_MS, byDeadline ? Math.max(1, left) : this.#idleMs));
     try {
       const chunk = await this.#reader.read();
       if (this.#timedOut !== null) return { kind: this.#timedOut === "idle" ? "timeout" : "deadline" };
@@ -122,6 +122,8 @@ export type AttemptOutcome =
       body: Uint8Array | null;
       /** Why the body could not be read: deadline, caller abort or a broken connection. */
       bodyFailure: "timeout" | "aborted" | "broken" | "oversized" | null;
+      /** Decoded body bytes read, also of a body that was refused or cut off. */
+      received: number;
       /** The unread body of an event stream or download (`AttemptRequest.stream`); `body` is then null. */
       stream?: StreamBody;
     }
@@ -234,13 +236,15 @@ export async function attempt(fetchImpl: typeof fetch, req: AttemptRequest): Pro
       handedOver = true;
       clearTimeout(timer);
       const stream = new StreamBody(response.body.getReader(), controller, req.signal, onAbort, req.idleMs ?? req.timeoutMs, req.stream === "bytes" ? req.deadlineMs : undefined);
-      return { kind: "response", response, status: response.status, headers, body: null, bodyFailure: null, stream };
+      return { kind: "response", response, status: response.status, headers, body: null, bodyFailure: null, received: 0, stream };
     }
     let body: Uint8Array | null = null;
+    let received = 0;
     let bodyFailure: "timeout" | "aborted" | "broken" | "oversized" | null = null;
     try {
       if (req.maxResponseBytes === undefined) {
         body = new Uint8Array(await response.arrayBuffer());
+        received = body.byteLength;
       } else if (response.body === null) {
         // Fetch null bodies are empty; a custom fetch must honor that contract.
         body = new Uint8Array();
@@ -249,21 +253,20 @@ export async function attempt(fetchImpl: typeof fetch, req: AttemptRequest): Pro
         const cancel = (): void => { void reader.cancel().catch(() => undefined); };
         controller.signal.addEventListener("abort", cancel, { once: true });
         const chunks: Uint8Array[] = [];
-        let size = 0;
         try {
           const length = headers["content-length"];
           if (req.method !== "HEAD" && ![204, 205, 304].includes(response.status)
             && length !== undefined && /^\d+$/.test(length) && Number(length) > req.maxResponseBytes) bodyFailure = "oversized";
           while (bodyFailure === null) {
             const chunk = await reader.read();
+            received += chunk.value?.byteLength ?? 0;
             if (controller.signal.aborted) { bodyFailure = timedOut ? "timeout" : "aborted"; break; }
             if (chunk.done) break;
-            size += chunk.value.byteLength;
-            if (size > req.maxResponseBytes) { bodyFailure = "oversized"; break; }
+            if (received > req.maxResponseBytes) { bodyFailure = "oversized"; break; }
             chunks.push(chunk.value);
           }
           if (bodyFailure === null) {
-            body = new Uint8Array(size);
+            body = new Uint8Array(received);
             let offset = 0;
             for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
           }
@@ -276,7 +279,7 @@ export async function attempt(fetchImpl: typeof fetch, req: AttemptRequest): Pro
     } catch {
       bodyFailure = timedOut ? "timeout" : req.signal?.aborted ? "aborted" : "broken";
     }
-    return { kind: "response", response, status: response.status, headers, body, bodyFailure };
+    return { kind: "response", response, status: response.status, headers, body, bodyFailure, received };
   } finally {
     if (!handedOver) {
       clearTimeout(timer);

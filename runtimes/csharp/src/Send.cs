@@ -65,9 +65,9 @@ public sealed partial class ClientCore
         {
             attempts++;
             // No attempt starts once the deadline has passed; a mutation already sent keeps its outcome.
-            if (previousMutation is not null && DeadlinePassed(opts))
+            if ((p.Lost ?? previousMutation) is TungstenError earlier && DeadlinePassed(opts))
             {
-                throw new Failure(previousMutation);
+                throw new Failure(earlier);
             }
             CheckDeadline(op, opts, "before the request could be sent");
             // Each attempt's timeout is cut to the time left before the call's deadline.
@@ -123,6 +123,10 @@ public sealed partial class ClientCore
                 outcome = await Transport.AttemptAsync(http, new AttemptRequest { Url = target, Method = method, Headers = entries, Body = body, Timeout = timeoutNow, Stream = stream, Idle = idle, MaxResponseBytes = cap }, ct).ConfigureAwait(false);
             }
             p.FinalUrl = target;
+            if (outcome.Kind == OutcomeKind.Response && outcome.Status == 401)
+            {
+                DropRejectedToken(entries);
+            }
             var cctx = new CallContext { Api = api, Op = op, Key = p.Key, HasKey = p.HasKey, KeyHeader = p.KeyHeader, Attempts = attempts, Check = check };
             TungstenError error;
             // An attempt the deadline cut is the last one, even if its timer fired a little early.
@@ -141,10 +145,20 @@ public sealed partial class ClientCore
             }
             var d = p.Secrets.Scrub(error.Diagnostic);
             var done = error with { Diagnostic = d };
-            if (mutation && (previousMutation is null || previousMutation.Diagnostic.Category != Category.OutcomeUnknown
-                || d.Category == Category.OutcomeUnknown))
+            if (mutation)
             {
                 previousMutation = done;
+                if (d.Category == Category.OutcomeUnknown)
+                {
+                    p.Lost = done;
+                }
+            }
+            // An attempt that was not sent, or a retry that never started, says nothing about an
+            // earlier attempt whose outcome is unknown.
+            var interrupted = p.Lost ?? done;
+            if (d.HttpStatus is null)
+            {
+                done = interrupted;
             }
             if (cut || attempts > plan.Max || !RetryableCategory(d.Category))
             {
@@ -156,7 +170,7 @@ public sealed partial class ClientCore
             }
             if (ct.IsCancellationRequested)
             {
-                throw new Failure(done);
+                throw new Failure(interrupted);
             }
             double delayMs;
             if (d.RetryAfterMs is long after && plan.HonorRetryAfter)
@@ -181,7 +195,7 @@ public sealed partial class ClientCore
             // A retry that could not start before the deadline is not waited for.
             if (Remaining(opts) is TimeSpan rest && rest <= Util.DurationMs(delayMs))
             {
-                throw new Failure(done);
+                throw new Failure(interrupted);
             }
             Hooks(m => m.OnRetry(rctx, d));
             try
@@ -190,7 +204,7 @@ public sealed partial class ClientCore
             }
             catch (OperationCanceledException)
             {
-                throw new Failure(done);
+                throw new Failure(interrupted);
             }
         }
     }
