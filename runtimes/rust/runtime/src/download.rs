@@ -436,7 +436,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.download_with(op, &args, opts, transfer),
+                Box::pin(self.download_with(op, &args, opts, transfer)),
             ),
         )
         .await;

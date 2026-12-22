@@ -1063,7 +1063,7 @@ where
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| {
-                    let accounts: Vec<&str> = index
+                    let mut accounts: Vec<&str> = index
                         .entries
                         .iter()
                         .filter(|e| {
@@ -1072,6 +1072,9 @@ where
                         })
                         .map(|e| e.partition.account.as_str())
                         .collect();
+                    // One account can have several entries (another store, other scopes).
+                    accounts.sort_unstable();
+                    accounts.dedup();
                     match accounts.as_slice() {
                         [only] => (*only).to_string(),
                         _ => DEFAULT_ACCOUNT.to_string(),

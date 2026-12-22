@@ -190,8 +190,10 @@ cannot restart it. No attempt starts after it expires: the call fails with
 `code` `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
 deadline returns the last failure at once. When a retry of a mutation is
-interrupted or never reaches the server, the earlier attempt's `OUTCOME_UNKNOWN`
-is returned. For `stream()` it bounds connecting
+interrupted, never reaches the server, abandons its upload, or gets a retryable
+answer whose wait would pass the deadline, the earlier attempt's
+`OUTCOME_UNKNOWN` is returned. A mutation whose event stream was cut off reports
+`OUTCOME_UNKNOWN` too when its reconnect is never sent. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout`). An OAuth token
 request runs as its own task: the call stops waiting for it at the deadline or
 when its future is dropped, but the request is not cancelled, so a shared
@@ -294,8 +296,9 @@ operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
 `cancelled`. Only a `call` operation's end carries the final `http_status`
-and `response_bytes`, the decoded body bytes read for that answer (`None` for
-streams, downloads and calls without a response).
+and `response_bytes`, the decoded body bytes read for that answer, also when
+its body was refused or cut off (`None` for streams, downloads and results
+without an answer).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller

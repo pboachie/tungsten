@@ -84,6 +84,9 @@ struct Open {
     decoder: Utf8Decoder,
     queue: VecDeque<SseEvent>,
     ended: bool,
+    /// The connection failed; kept for a `next` that is dropped while it
+    /// reconnects, as the body cannot be read again.
+    dropped: Option<Dropped>,
     /// The parser stopped at an event over the size limit; the events queued
     /// before it are delivered first.
     oversize: bool,
@@ -202,10 +205,13 @@ impl EventStream {
             match &mut self.state {
                 State::Done => return None,
                 State::Idle => {
-                    match self
-                        .core
-                        .open_stream(&self.op, &self.spec, &self.args, &self.opts, None)
-                        .await
+                    // Boxed (as the reconnect below): sending is a large
+                    // future, reading the next event a small one.
+                    match Box::pin(
+                        self.core
+                            .open_stream(&self.op, &self.spec, &self.args, &self.opts, None, None),
+                    )
+                    .await
                     {
                         Ok(open) => self.state = State::Open(Box::new(open)),
                         Err(error) => {
@@ -234,7 +240,9 @@ impl EventStream {
                         self.state = State::Done;
                         return Some(Err(error));
                     }
-                    let dropped = if open.ended {
+                    let dropped = if let Some(dropped) = open.dropped {
+                        dropped
+                    } else if open.ended {
                         // A stream that names its terminal event has not finished without it.
                         if self.spec.done.is_none() {
                             self.state = State::Done;
@@ -268,6 +276,7 @@ impl EventStream {
                             BodyRead::Lost => Dropped::Lost,
                         }
                     };
+                    open.dropped = Some(dropped);
                     if !self.core.may_reconnect(open) {
                         // Without reconnects a clean end stays a clean end.
                         let clean = dropped == Dropped::EarlyEnd && open.reconnects == 0;
@@ -275,10 +284,11 @@ impl EventStream {
                         self.state = State::Done;
                         return if clean { None } else { Some(Err(error)) };
                     }
-                    match self
-                        .core
-                        .reconnect(&self.op, &self.spec, &self.args, &self.opts, open)
-                        .await
+                    match Box::pin(
+                        self.core
+                            .reconnect(&self.op, &self.spec, &self.args, &self.opts, open, dropped),
+                    )
+                    .await
                     {
                         Ok(fresh) => **open = fresh,
                         Err(error) => {
@@ -687,6 +697,9 @@ impl ClientCore {
         EventStream::new(self.clone(), op, spec, args, opts)
     }
 
+    /// Prepare and send a stream request. `cut` is how the stream of a
+    /// mutation ended when this reconnects it; it is returned when the
+    /// reconnect is never sent.
     async fn open_stream(
         &self,
         op: &OperationDescriptor,
@@ -694,6 +707,7 @@ impl ClientCore {
         args: &Value,
         opts: &CallOptions,
         resume_from: Option<&str>,
+        cut: Option<Error>,
     ) -> std::result::Result<Open, Error> {
         let mut opts = opts.clone();
         let mut headers = BTreeMap::new();
@@ -715,9 +729,16 @@ impl ClientCore {
         }
         opts.headers = headers;
         let args = with_stream_flag(op, spec, args);
-        let prepared = self
+        let prepared = match self
             .prepare(op, &args, &opts, Purpose::Call, None, None)
-            .await?;
+            .await
+        {
+            Ok(prepared) => match cut {
+                Some(_) => prepared.detach().attach(op, cut),
+                None => prepared,
+            },
+            Err(error) => return Err(cut.unwrap_or(error)),
+        };
         self.start_stream(op, prepared, opts).await
     }
 
@@ -773,6 +794,7 @@ impl ClientCore {
             decoder: Utf8Decoder::new(),
             queue: VecDeque::new(),
             ended: false,
+            dropped: None,
             oversize: false,
             meta: start.meta,
             count: 0,
@@ -815,7 +837,11 @@ impl ClientCore {
         args: &Value,
         opts: &CallOptions,
         old: &mut Open,
+        dropped: Dropped,
     ) -> std::result::Result<Open, Error> {
+        // The server accepted the mutation, so a reconnect that is never
+        // sent leaves its outcome unknown.
+        let cut = is_mutation(op).then(|| self.interrupted(op, old, Some(dropped)));
         let cap = self.inner.reconnect_max.as_secs_f64() * 1000.0;
         let ceiling = (old.last_retry.unwrap_or(DEFAULT_RECONNECT_MS) as f64).min(cap);
         let wait = ceiling - self.random() * 0.25 * ceiling;
@@ -824,14 +850,14 @@ impl ClientCore {
         // the TypeScript and Python runtimes do, rather than preparing it anew.
         let mut fresh = match old.request.take() {
             Some(request) => {
-                let mut prepared = request.attach(op);
+                let mut prepared = request.attach(op, cut);
                 if let Some(id) = old.last_id.as_deref() {
                     prepared.headers.set("Last-Event-ID", id, false);
                 }
                 self.start_stream(op, prepared, old.opts.clone()).await?
             }
             None => {
-                self.open_stream(op, spec, args, opts, old.last_id.as_deref())
+                self.open_stream(op, spec, args, opts, old.last_id.as_deref(), cut)
                     .await?
             }
         };

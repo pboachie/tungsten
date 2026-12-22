@@ -22,7 +22,7 @@ use crate::envelope::{Diag, scrub_diagnostic};
 use crate::expr::{describe_predicate, evaluate_expr, resolve_ref};
 use crate::helpers::{sent_arguments, with_arguments, with_wire_names};
 use crate::idempotency::has_replay_protection;
-use crate::prepare::{Prepared, Step, fail, with_auth_query};
+use crate::prepare::{Lost, Prepared, Step, fail, with_auth_query};
 use crate::scheduler::{Kind, Rejection};
 use crate::serialize::Payload;
 use crate::serialize::encode_component;
@@ -69,10 +69,16 @@ pub(crate) enum Handover {
 }
 
 impl Prepared<'_> {
-    /// The failure to report instead of one that sent nothing: an earlier
-    /// attempt may have taken effect.
+    /// The failure to return instead of one that says nothing about an
+    /// earlier attempt, which may have taken effect. The call's telemetry
+    /// then describes the answer to that attempt.
     fn lost_outcome(&self) -> Option<Error> {
-        crate::idempotency::lock(&self.lost).clone()
+        let lost = crate::idempotency::lock(&self.lost);
+        let lost = lost.as_ref()?;
+        if let Some(span) = crate::telemetry::current() {
+            span.read(lost.read);
+        }
+        Some(lost.error.clone())
     }
 }
 
@@ -371,13 +377,19 @@ impl ClientCore {
                 outcome,
                 AttemptOutcome::Response { .. } | AttemptOutcome::Streaming { .. }
             );
-            if let (Some(span), AttemptOutcome::Response { read, .. }) = (&span, &outcome) {
-                span.read(Some(*read));
+            let read = match &outcome {
+                AttemptOutcome::Response { read, .. } => Some(*read),
+                _ => None,
+            };
+            if let Some(span) = &span {
+                span.read(read);
             }
-            let unsent = matches!(outcome, AttemptOutcome::NotSent(_));
             let rejected = uploading
                 .as_ref()
                 .and_then(|sent| crate::upload::attempt_failure(&call_ctx, sent, mutation));
+            // The server cannot have processed a request it never got, or
+            // whose body was abandoned before its last byte.
+            let unprocessed = rejected.is_some() || matches!(outcome, AttemptOutcome::NotSent(_));
             let classified = match rejected {
                 Some(error) => Err(error),
                 None => self.classify_response(
@@ -441,21 +453,29 @@ impl ClientCore {
                 self.forget_client_token(prepared).await;
             }
             if mutation && diagnostic.category == Category::OutcomeUnknown {
-                *crate::idempotency::lock(&prepared.lost) = Some(Error {
-                    diagnostic: Box::new(diagnostic.clone()),
-                    partial: partial.clone(),
-                });
+                let mut lost = crate::idempotency::lock(&prepared.lost);
+                if !unprocessed || lost.is_none() {
+                    *lost = Some(Lost {
+                        error: Error {
+                            diagnostic: Box::new(diagnostic.clone()),
+                            partial: partial.clone(),
+                        },
+                        read,
+                    });
+                }
             }
-            // An attempt that never reached the server leaves the outcome of
-            // an earlier one unknown; an answer is reported as it is.
+            // An attempt the server did not process leaves the outcome of an
+            // earlier one unknown; an answer is reported as it is.
             let done = |d: Diagnostic, p: Option<Box<Value>>| {
-                prepared
-                    .lost_outcome()
-                    .filter(|_| unsent)
-                    .unwrap_or_else(|| Error {
-                        diagnostic: Box::new(d),
-                        partial: p,
-                    })
+                let earlier = if unprocessed {
+                    prepared.lost_outcome()
+                } else {
+                    None
+                };
+                earlier.unwrap_or_else(|| Error {
+                    diagnostic: Box::new(d),
+                    partial: p,
+                })
             };
             if attempts > retries.max || !retryable_category(diagnostic.category) {
                 return Err(done(diagnostic, partial));
@@ -512,7 +532,11 @@ impl ClientCore {
                         None,
                     );
                 }
-                return Err(done(diagnostic, partial));
+                // This answer asked for another attempt, so it does not
+                // settle what became of an earlier one.
+                return Err(prepared
+                    .lost_outcome()
+                    .unwrap_or_else(|| done(diagnostic, partial)));
             }
             let backoff = Pending::new(
                 span.as_ref(),

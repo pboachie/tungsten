@@ -441,8 +441,10 @@ impl ExportPages {
         }
         let item = crate::verify::with_deadline_at(
             self.deadline,
-            self.core
-                .page_step(&self.op, &mut self.state, &self.opts, None),
+            Box::pin(
+                self.core
+                    .page_step(&self.op, &mut self.state, &self.opts, None),
+            ),
         )
         .await;
         let resuming = std::mem::replace(&mut self.resuming, false);

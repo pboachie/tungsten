@@ -112,8 +112,15 @@ pub(crate) struct Prepared<'a> {
     /// Persists across retries and a 401 refresh of this logical request.
     pub may_have_sent: AtomicBool,
     /// The last failure of this mutation that left its outcome unknown; it
-    /// stands when nothing sent after it reached the server.
-    pub lost: std::sync::Mutex<Option<Error>>,
+    /// stands when nothing after it was processed or gave a final answer.
+    pub lost: std::sync::Mutex<Option<Lost>>,
+}
+
+/// An unknown outcome of an earlier attempt.
+pub(crate) struct Lost {
+    pub error: Error,
+    /// Body bytes read of the answer `error` describes, if it had one.
+    pub read: Option<u64>,
 }
 
 /// A [`Prepared`] request without its borrow of the operation: an open stream
@@ -158,7 +165,9 @@ impl Prepared<'_> {
 }
 
 impl Detached {
-    pub(crate) fn attach(self, op: &OperationDescriptor) -> Prepared<'_> {
+    /// The request again, for a reconnect after its stream ended with `cut`
+    /// (a mutation): the server accepted it, whatever becomes of the reconnect.
+    pub(crate) fn attach(self, op: &OperationDescriptor, cut: Option<Error>) -> Prepared<'_> {
         Prepared {
             op,
             args: self.args,
@@ -175,8 +184,7 @@ impl Detached {
             secrets: self.secrets,
             oauth: self.oauth,
             may_have_sent: self.may_have_sent,
-            // Its stream opened, so the earlier outcome is settled.
-            lost: std::sync::Mutex::new(None),
+            lost: std::sync::Mutex::new(cut.map(|error| Lost { error, read: None })),
         }
     }
 }
