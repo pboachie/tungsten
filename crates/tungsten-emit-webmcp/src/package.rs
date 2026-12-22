@@ -2,7 +2,7 @@
 //! Browser ESM package with explicit, scoped registration.
 
 use serde_json::{Value, json};
-use tungsten_emit::{CommentStyle, header};
+use tungsten_emit::{CommentStyle, header, js_value, json_string};
 use tungsten_ir::Ir;
 
 use crate::Options;
@@ -99,11 +99,11 @@ pub(crate) fn index_ts(ir: &Ir, options: &Options, manifest: &Value) -> String {
     out.push_str(&format!(
         "import {{ descriptors{} }} from {};\n",
         if has_macros { ", macros" } else { "" },
-        serde_json::to_string(&options.sdk_package).unwrap_or_default()
+        json_string(&options.sdk_package)
     ));
     out.push_str("import { customize } from \"./custom/index.js\";\n\n");
     out.push_str("/** Compiled catalog; importing this module does not register tools. */\nexport const manifest: WebMcpManifest = ");
-    out.push_str(json_text(manifest).trim_end());
+    out.push_str(&js_value(manifest));
     out.push_str(";\n\n");
     out.push_str("export type RegisterOptions = Omit<RegisterTungstenWebMcpOptions, \"core\" | \"manifest\" | \"macros\"> & {\n  /** Browser-safe client configuration supplied by the host application. */\n  client?: ClientOptions;\n};\n\n");
     out.push_str("/** Register page-scoped tools. Dispose the returned handle on navigation. */\nexport async function register(options: RegisterOptions = {}): Promise<WebMcpRegistration> {\n  const { client, ...registration } = options;\n  const core = new ClientCore(descriptors.api, { ...client, operations: descriptors.operations });\n  return registerTungstenWebMcp(customize({\n    ...registration,\n    core,\n    manifest,\n");

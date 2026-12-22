@@ -30,7 +30,9 @@
 
 use serde_json::Value;
 use tungsten_core::{Diagnostic, Diagnostics};
-use tungsten_emit::{CommentStyle, Emitter, FileSet, TargetConfig, header, one_line, xml_comment};
+use tungsten_emit::{
+    CommentStyle, Emitter, FileSet, TargetConfig, header, json_string, one_line, xml_comment,
+};
 use tungsten_ir::Ir;
 
 use crate::env::{self, Credentials};
@@ -246,7 +248,7 @@ fn head(ir: &Ir) -> String {
 
 /// A Python (and TOML basic) string literal: JSON escapes are valid in both.
 fn lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
+    json_string(s)
 }
 
 /// The API's title without a trailing "API", on one line.

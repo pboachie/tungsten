@@ -635,7 +635,9 @@ fn confirmation(
         );
     }
     if let Some(message) = &c.message {
-        for name in crate::check::placeholders(message).unwrap_or_default() {
+        // A placeholder may be repeated; it is checked once.
+        let names = crate::check::placeholders(message).unwrap_or_default();
+        for name in names.into_iter().collect::<BTreeSet<_>>() {
             request_field(cx, op, &name, origin, "confirmation", "/message", r);
         }
     }

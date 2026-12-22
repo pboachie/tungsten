@@ -53,7 +53,7 @@ pub fn dec(ft: &Ft) -> String {
         Fk::Bytes => "Codec.bytes".into(),
         Fk::Binary => "Codec.binary".into(),
         Fk::Any => "Codec.any".into(),
-        Fk::Named(name) => format!("(fun n d -> {name}.FromJson(n, d))"),
+        Fk::Named { .. } => format!("(fun n d -> {})", dec_call(ft, "n", "d")),
         Fk::List(item) => format!("(Codec.list {})", dec(item)),
         Fk::Map(value) => format!("(Codec.map {})", dec(value)),
     }
@@ -73,7 +73,7 @@ pub fn enc(ft: &Ft) -> String {
         Fk::Bytes => "Codec.encBytes".into(),
         Fk::Binary => "Codec.encBinary".into(),
         Fk::Any => "Codec.encAny".into(),
-        Fk::Named(name) => format!("(fun (v: {name}) -> v.ToJson())"),
+        Fk::Named { name, .. } => format!("(fun (v: {name}) -> v.ToJson())"),
         Fk::List(item) => format!("(Codec.encList {})", enc(item)),
         Fk::Map(value) => format!("(Codec.encMap {})", enc(value)),
     }
@@ -83,7 +83,11 @@ pub fn enc(ft: &Ft) -> String {
 /// type `ft`, as an expression.
 pub fn dec_call(ft: &Ft, n: &str, d: &str) -> String {
     match &ft.kind {
-        Fk::Named(name) if !ft.nullable => format!("{name}.FromJson({n}, {d})"),
+        Fk::Named {
+            name,
+            shadowed: true,
+        } if !ft.nullable => format!("Codec.model<{name}> {n} {d}"),
+        Fk::Named { name, .. } if !ft.nullable => format!("{name}.FromJson({n}, {d})"),
         _ => format!("{} {n} {d}", dec(ft)),
     }
 }
@@ -115,7 +119,7 @@ fn list_binding(w: &mut Writer, head: &str, items: &[String]) {
 /// The JSON of the value `e` of type `ft`, as an expression.
 pub fn enc_call(ft: &Ft, e: &str) -> String {
     match &ft.kind {
-        Fk::Named(_) if !ft.nullable => format!("{e}.ToJson()"),
+        Fk::Named { .. } if !ft.nullable => format!("{e}.ToJson()"),
         _ => format!("{} {e}", enc(ft)),
     }
 }
@@ -525,30 +529,15 @@ impl Ctx<'_> {
         } else {
             ("int64", "Codec.int64", "Codec.encInt64")
         };
-        let variant_names = self
-            .names
-            .enum_variants
-            .get(&t.id)
-            .cloned()
-            .unwrap_or_default();
-        let mut taken: Vec<String> = typeref::CASE_NAMES
-            .iter()
-            .chain(fs::RECORD_MEMBERS)
-            .map(|s| s.to_string())
-            .collect();
         let cases: Vec<(String, String)> = values
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let base = variant_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Value{i}"));
+            .zip(self.enum_cases(&t.id, values.len()))
+            .map(|(v, case)| {
                 let literal = match &v.value {
                     serde_json::Value::String(s) => lit(s),
                     other => format!("{other}L"),
                 };
-                (fs::unique(fs::case_name(base), &mut taken), literal)
+                (case, literal)
             })
             .collect();
         w.line(format!("{keyword} [<RequireQualifiedAccess>] {name} ="));
@@ -633,27 +622,12 @@ impl Ctx<'_> {
         let Shape::Enum { values, .. } = &t.shape else {
             return;
         };
-        let variant_names = self
-            .names
-            .enum_variants
-            .get(&t.id)
-            .cloned()
-            .unwrap_or_default();
-        let mut taken: Vec<String> = typeref::CASE_NAMES
-            .iter()
-            .chain(fs::RECORD_MEMBERS)
-            .map(|s| s.to_string())
-            .collect();
         let cases: Vec<(String, String)> = values
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let base = variant_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Value{i}"));
+            .zip(self.enum_cases(&t.id, values.len()))
+            .map(|(v, case)| {
                 let text = serde_json::to_string(&v.value).unwrap_or_else(|_| "null".into());
-                (fs::unique(fs::case_name(base), &mut taken), lit(&text))
+                (case, lit(&text))
             })
             .collect();
         w.line(format!("{keyword} [<RequireQualifiedAccess>] {name} ="));
@@ -873,31 +847,11 @@ impl Ctx<'_> {
             return;
         };
         let from = Some(ns);
-        let variant_names = self
-            .names
-            .union_variants
-            .get(&t.id)
-            .cloned()
-            .unwrap_or_default();
-        let mut taken: Vec<String> = typeref::CASE_NAMES
-            .iter()
-            .chain(fs::RECORD_MEMBERS)
-            .map(|s| s.to_string())
-            .collect();
         let variants: Vec<(String, Ft)> = u
             .variants
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let base = variant_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Variant{i}"));
-                (
-                    fs::unique(fs::case_name(base), &mut taken),
-                    self.ft(&v.ty, from),
-                )
-            })
+            .zip(self.union_cases(&t.id, u.variants.len()))
+            .map(|(v, case)| (case, self.ft(&v.ty, from)))
             .collect();
         w.line(format!("{keyword} [<RequireQualifiedAccess>] {name} ="));
         w.indent();

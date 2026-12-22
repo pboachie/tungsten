@@ -780,6 +780,10 @@ pub mod codes {
             "pagination items path does not resolve to an array in the success schema",
         ),
         (
+            "GO007",
+            "property name cannot be written in a Go struct tag",
+        ),
+        (
             "HR001",
             "HAR capture exceeds the byte, nesting or node limit",
         ),

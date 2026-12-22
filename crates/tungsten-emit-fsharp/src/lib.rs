@@ -208,6 +208,9 @@ pub struct Ctx<'a> {
     pub single_model_namespace: bool,
     /// The F# name of every model ([`Ctx::placed_names`]).
     pub model_names: std::collections::BTreeMap<tungsten_ir::TypeId, String>,
+    /// The (F# namespace, name) of every model's union cases
+    /// ([`Ctx::placed_cases`]).
+    pub model_cases: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Ctx<'_> {
@@ -412,8 +415,10 @@ fn context<'a>(
         opts,
         single_model_namespace: model_namespaces.len() <= 1,
         model_names: std::collections::BTreeMap::new(),
+        model_cases: std::collections::BTreeSet::new(),
     };
     ctx.model_names = ctx.placed_names();
+    ctx.model_cases = ctx.placed_cases();
     ctx
 }
 

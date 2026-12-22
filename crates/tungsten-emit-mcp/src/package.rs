@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
-use tungsten_emit::{CommentStyle, header, one_line, xml_comment};
+use tungsten_emit::{CommentStyle, header, js_key, json_string, one_line, xml_comment};
 use tungsten_ir::Ir;
 
 use crate::budget::{Budget, INDEX_BUDGET};
@@ -29,7 +29,7 @@ fn json_text(value: &Value) -> String {
 
 /// A TypeScript string literal.
 fn ts_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
+    json_string(s)
 }
 
 pub(crate) fn package_json(ir: &Ir, opts: &Options) -> String {
@@ -201,16 +201,12 @@ pub(crate) fn server_ts(ir: &Ir, opts: &Options, manifest: &McpManifest) -> Stri
     for s in schemes {
         match &s.credentials {
             Credentials::Secret { env, .. } => {
-                out.push_str(&format!(
-                    "  {}: {},\n",
-                    ts_string(&s.scheme),
-                    ts_string(env)
-                ));
+                out.push_str(&format!("  {}: {},\n", js_key(&s.scheme), ts_string(env)));
             }
             Credentials::Parts(parts) => {
-                out.push_str(&format!("  {}: {{\n", ts_string(&s.scheme)));
+                out.push_str(&format!("  {}: {{\n", js_key(&s.scheme)));
                 for (key, env, _) in parts {
-                    out.push_str(&format!("    {}: {},\n", ts_string(key), ts_string(env)));
+                    out.push_str(&format!("    {}: {},\n", js_key(key), ts_string(env)));
                 }
                 out.push_str("  },\n");
             }

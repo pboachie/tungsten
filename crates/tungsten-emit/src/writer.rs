@@ -60,6 +60,73 @@ pub fn xml_comment(text: &str) -> String {
     out
 }
 
+/// A double-quoted string literal in JSON syntax, which TypeScript, Python
+/// and TOML read the same way. Control characters, U+2028, U+2029 and
+/// bidirectional controls are escapes, so the source displays as it is.
+pub fn json_string(text: &str) -> String {
+    let json = serde_json::Value::from(text).to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() || is_line_terminator(c) || is_bidi_control(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A property key of a JavaScript object literal in quotes. `__proto__` is a
+/// computed key: a plain one would set the prototype instead of defining a
+/// property.
+pub fn js_key(name: &str) -> String {
+    if name == "__proto__" {
+        format!("[{}]", json_string(name))
+    } else {
+        json_string(name)
+    }
+}
+
+/// A JSON value as a JavaScript expression, laid out like pretty-printed
+/// JSON with two-space indent ([`json_string`], [`js_key`]).
+pub fn js_value(value: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, depth: usize, out: &mut String) {
+        use serde_json::Value;
+        let (open, close, len) = match value {
+            Value::Object(map) => ('{', '}', map.len()),
+            Value::Array(items) => ('[', ']', items.len()),
+            Value::String(text) => return out.push_str(&json_string(text)),
+            other => return out.push_str(&other.to_string()),
+        };
+        out.push(open);
+        let mut item = |i: usize, key: Option<&str>, value: &Value| {
+            out.push_str(if i == 0 { "\n" } else { ",\n" });
+            out.push_str(&"  ".repeat(depth + 1));
+            if let Some(key) = key {
+                out.push_str(&js_key(key));
+                out.push_str(": ");
+            }
+            write(value, depth + 1, out);
+        };
+        match value {
+            Value::Object(map) => map
+                .iter()
+                .enumerate()
+                .for_each(|(i, (k, v))| item(i, Some(k), v)),
+            Value::Array(items) => items.iter().enumerate().for_each(|(i, v)| item(i, None, v)),
+            _ => {}
+        }
+        if len > 0 {
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+        }
+        out.push(close);
+    }
+    let mut out = String::new();
+    write(value, 0, &mut out);
+    out
+}
+
 /// Whether some target language ends a source line at this character.
 pub(crate) fn is_line_terminator(c: char) -> bool {
     matches!(

@@ -62,6 +62,14 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
          success response, or remove the pagination declaration.",
     ),
     e(
+        "GO007",
+        "A property name holds a character that encoding/json does not accept in a struct tag \
+         (a comma, quote, backslash or backtick, for example), so the field of the named Go \
+         type is not read or written by encoding/json.",
+        "Send the member through `Client.Invoke` with a map, which passes it on unchanged, and \
+         read it from `Response.Raw`; or rename the property if you control the API.",
+    ),
+    e(
         "HR001",
         "The HAR capture is larger than the import limits: its byte size, nesting depth or \
          node count is over the budget. Nothing was imported.",

@@ -12,6 +12,7 @@
 //! an escaped string literal. `'''` can never occur, since no piece is a
 //! triple-quoted string.
 
+use tungsten_emit::is_bidi_control;
 use tungsten_emit::sdk::{DocumentOptions, NameMap, SdkPlan, document_value};
 
 use crate::Gen;
@@ -63,7 +64,7 @@ pub(crate) fn document_text(g: &Gen<'_, '_>) -> String {
 
 /// Whether a raw single-quoted Dart string can carry `c`.
 fn raw_ok(c: char) -> bool {
-    c != '\'' && (c as u32) >= 0x20 && c != '\u{7f}' && c != '\u{2028}' && c != '\u{2029}'
+    c != '\'' && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}') && !is_bidi_control(c)
 }
 
 /// The length of `c` inside an escaped string literal ([`str_lit`]).

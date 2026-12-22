@@ -279,21 +279,25 @@ func (g *gen) planOps() {
 		}
 		if p.body != nil {
 			if bodyFields != nil {
+				owner := p.request
+				if t, ok := g.byID[p.body.content.Ty.Named]; ok {
+					owner = t.name
+				}
 				for i, f := range bodyFields {
 					base := g.goTypeOf(&f.Ty, append(append([]string(nil), hint...), f.Name.Words...))
 					plan := fieldPlan{goName: fieldNames[len(p.params)+i], field: f}
 					switch f.Presence {
 					case "required":
-						plan.goType, plan.tag = base, g.fieldTag(f, false)
+						plan.goType, plan.tag = base, g.fieldTag(owner, f, false)
 					case "required_nullable":
-						plan.goType, plan.tag = base, g.fieldTag(f, false)
+						plan.goType, plan.tag = base, g.fieldTag(owner, f, false)
 						if !pointerLike(base) {
 							plan.goType = "*" + base
 						}
 					case "optional_nullable":
-						plan.goType, plan.tag, plan.patch = "*tungsten.Patch["+base+"]", g.fieldTag(f, true), true
+						plan.goType, plan.tag, plan.patch = "*tungsten.Patch["+base+"]", g.fieldTag(owner, f, true), true
 					default:
-						plan.goType, plan.tag = base, g.fieldTag(f, true)
+						plan.goType, plan.tag = base, g.fieldTag(owner, f, true)
 						if base != "json.RawMessage" && !strings.HasPrefix(base, "*") {
 							plan.goType = "*" + base
 						}

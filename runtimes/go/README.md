@@ -206,6 +206,14 @@ each supported platform, including Windows and WSL.
 
 ## Limits
 
+A struct tag cannot name a member whose name holds a comma, quote, backslash or
+backtick, among others. The emitter reports it (GO007) and encoding/json skips
+its field: send the member through `Client.Invoke` with a map and read it from
+`Response.Raw`. `Invoke`, `PreviewOperation`, `Paginate` and `StreamEvents` send
+what the map holds: when the typed request cannot hold exactly that, the
+runtime validates and sends the map itself. An explicit null for a member that
+is not nullable is therefore refused as `VALIDATION_FAILED`, not left out.
+
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
 wildcards); a file part's own media type wins. Of the entry's `headers`, only

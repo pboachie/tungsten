@@ -56,7 +56,7 @@ pub fn dec(ft: &Ft) -> String {
         Fk::Bytes => "Codec.bytes".into(),
         Fk::Binary => "Codec.binary".into(),
         Fk::Any => "Codec.any".into(),
-        Fk::Named(name) => format!("(fun n d -> {name}.FromJson(n, d))"),
+        Fk::Named { .. } => format!("(fun n d -> {})", dec_call(ft, "n", "d")),
         Fk::List(item) => format!("(Codec.list {})", dec(item)),
         Fk::Map(value) => format!("(Codec.map {})", dec(value)),
     }
@@ -76,7 +76,7 @@ pub fn enc(ft: &Ft) -> String {
         Fk::Bytes => "Codec.encBytes".into(),
         Fk::Binary => "Codec.encBinary".into(),
         Fk::Any => "Codec.encAny".into(),
-        Fk::Named(name) => format!("(fun (v: {name}) -> (v.ToJson(): JsonNode))"),
+        Fk::Named { name, .. } => format!("(fun (v: {name}) -> (v.ToJson(): JsonNode))"),
         Fk::List(item) => format!("(Codec.encList {})", enc(item)),
         Fk::Map(value) => format!("(Codec.encMap {})", enc(value)),
     }
@@ -367,7 +367,10 @@ impl Ctx<'_> {
                             _ => None,
                         })
                         .collect();
-                    result = Ft::of(Fk::Named(name.clone()));
+                    result = Ft::of(Fk::Named {
+                        name: name.clone(),
+                        shadowed: false,
+                    });
                     Some(ByStatus { name, cases })
                 }
                 _ => None,
