@@ -390,7 +390,9 @@ token-store commit; an old refresh cannot replace a newer login, even when the
 provider reissues identical token strings. Ordinary external/low-level store
 writes bypass the managed epoch; use logout and a new managed session when
 replacing credentials outside these helpers. Refresh flights are keyed by epoch
-and limited to 32 owned jobs, retained until settlement.
+and limited to 32 owned jobs, retained until settlement. A call that another
+call's refresh overtakes reads the store again and uses the refreshed token; a
+logout or a new login refuses it.
 
 Code/refresh response bodies default to 65,536 bytes, independently of ordinary
 API call limits. `ClientOptions.maxOAuthTokenResponseBytes` accepts a positive

@@ -1294,7 +1294,7 @@ impl TokenSource for ClientCore {
         &'a self,
         scheme: &'a str,
     ) -> BoxFuture<'a, std::result::Result<String, String>> {
-        Box::pin(self.stored_token(scheme, false))
+        Box::pin(self.stored_token(scheme))
     }
 
     fn token<'a>(
