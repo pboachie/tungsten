@@ -5,7 +5,7 @@ A native Python Model Context Protocol (MCP) server runtime for APIs generated b
 manifest over stdio or Streamable HTTP on top of the generated Python SDK, so a server needs neither Node
 nor a generated TypeScript SDK.
 
-**Experimental, unreleased 0.2.0.** The package is not published. Its scope is the first
+**Experimental.** The package is not published. Its scope is the first
 slices of [#154](https://github.com/pboachie/tungsten/issues/154): discrete and progressive
 tools over stdio and Streamable HTTP. The TypeScript runtime (`@elysra/tungsten-mcp`, the `mcp` target) remains the
 supported MCP server. See [Limits](#limits) before you use it.

@@ -65,7 +65,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 Incoming webhooks: `verify_webhook` accepts a body of at most 1 MiB by default
 (`max_body_bytes`) and a signature header of at most 8192 characters, rejects a signed
@@ -77,13 +77,13 @@ surrogate or a number outside the double range. A `str` body or secret is encode
 U+FFFD, as TypeScript does. `claim` must be synchronous: an `async def` claim, or one
 returning an awaitable, raises `TypeError`. Replay tracking is the
 application's `claim` hook; the runtime keeps no delivery state. An event without an
-`id` is claimed as `<t>.<lowercase hex SHA-256 of the body>`. Unreleased 0.2.0 only.
+`id` is claimed as `<t>.<lowercase hex SHA-256 of the body>`.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
 through it.
 
-In unreleased 0.2.0, `ClientCore.export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
+`ClientCore.export_pages(op, args, checkpoint, opts)` runs a read-only paginated operation as a durable
 export: every page carries a sealed `checkpoint` token and a `complete` flag.
 Persist the token only after the page's items are committed to your sink, and
 pass it back as `checkpoint["resume"]` after a restart to continue with the next page. A
@@ -112,7 +112,7 @@ runtime is not guaranteed to resume in another. `describe_checkpoint(token)` ret
 operation, style, state, page count and issue time without the cursor, for
 logs and support bundles.
 
-In unreleased 0.2.0, `deadline_ms` (on `ClientOptions` or `CallOptions`) sets a total
+`deadline_ms` (on `ClientOptions` or `CallOptions`) sets a total
 deadline for one logical call, separate from the per-attempt `timeout_ms`. It is
 measured on a monotonic clock and covers authentication, idempotency-key
 reservation, every attempt (each one's `timeout_ms` is cut to the time left),
@@ -130,7 +130,7 @@ longer waited for (on `ClientCore` they run on a bounded worker pool, as for
 injected transport that blocks without honouring the request's timeouts can
 delay the result past the deadline on `ClientCore`. Default: no total deadline.
 
-In unreleased 0.2.0, a whole binary request body also takes an `UploadSource`:
+A whole binary request body also takes an `UploadSource`:
 `UploadSource.one_shot(chunks, length=..., sha256=...)` (an iterator of bytes, or an
 async iterator on `AsyncClientCore`, read at most once) or
 `UploadSource.recreatable(lambda: chunks, ...)` (opened again for every attempt). A
@@ -143,7 +143,7 @@ Operations whose idempotency key or confirmation depends on the body require
 `sha256`, which is also the `content_hash` key. Sources are refused inside JSON, form
 and multipart bodies. Ranged or resumable uploads are not supported.
 
-In unreleased 0.2.0, `download(op, args, {"max_bytes": ..., "on_progress": ...})` streams a
+`download(op, args, {"max_bytes": ..., "on_progress": ...})` streams a
 2xx body instead of buffering it: read the returned `Download` (`AsyncDownload` on
 `AsyncClientCore`) with `read()`, iteration, or `write_to(sink)`, which calls the sink (and
 awaits what it returns, on the async core) before the next read. The body is bounded by
@@ -173,7 +173,7 @@ and returns a nonretryable error with only the admitted events as `partial`.
 Calling `collect()` with no arguments uses both defaults; pass larger finite budgets, or
 iterate / `reduce` / `on` for long or large streams.
 
-In unreleased 0.2.0, schema `minLength` and `maxLength` count Unicode code points, as
+Schema `minLength` and `maxLength` count Unicode code points, as
 JSON Schema does: an emoji outside the Basic Multilingual Plane is one character, and a
 lone surrogate counts as one. A schema `pattern` that Python's `re` cannot compile is not
 enforced: the value is accepted and the client reports a `PATTERN_UNCHECKED` diagnostic
@@ -186,7 +186,7 @@ Untagged unions keep unchecked-pattern notes from the first variant that
 accepts the value, including nested paths. Rejected variants do not contribute
 speculative notes, including when every variant rejects the value.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.max_response_bytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -213,7 +213,7 @@ Default idempotency and OAuth token state are in memory. A
 `FileIdempotencyStore` is available for durable idempotency keys; it does not
 store OAuth tokens. Applications own persistence, permissions and lifecycle.
 
-In unreleased 0.2.0, a client can bound its outbound requests with an opt-in
+A client can bound its outbound requests with an opt-in
 request scheduler (`ClientOptions.scheduler`, a `RequestScheduler` or `SchedulerOptions`). Without one, every call is sent at
 once, as before. With one, each scope (the client's `tenant` plus the request
 origin, or the tenant alone with scope `"scheduler"`) allows at most `max_active`
@@ -254,7 +254,7 @@ secret and few distinct values; nothing is buffered, and an observer's
 exception or panic is ignored. Read `stats()` for current counts.
 See the [bulk-sync example](https://github.com/pboachie/tungsten/tree/main/examples/bulk-sync).
 
-In unreleased 0.2.0, a client can report local telemetry for `call()` (sync and async) to an
+A client can report local telemetry for `call()` (sync and async) to an
 opt-in observer (`ClientOptions.telemetry`, a callable or an object with `on_event`). It is off by default and the runtime never sends
 telemetry anywhere. Each operation gets a `call_id`; events (`schema_version`
 1) mark `operation.start`/`operation.end`, `attempt.start`/`attempt.end` per

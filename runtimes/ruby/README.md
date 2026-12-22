@@ -74,7 +74,7 @@ grant an exception. Anonymous HTTP requests remain supported.
 
 ## Managed OAuth authorization
 
-In unreleased 0.2.0, `client.oauth(scheme).authorization_url` begins a managed
+`client.oauth(scheme).authorization_url` begins a managed
 authorization attempt. Configure the scheme with `flow: "authorizationCode"`,
 `client_id`, `redirect_uri`, and a `client_secret` only when the provider requires
 one. Qualify the provider's S256 support and issuer response before enabling them:
@@ -202,7 +202,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -214,7 +214,7 @@ default variant's model. Schema validation of the response checks it against
 that variant's own field types. Without `defaultMapping` such a hash is
 returned as it is.
 
-In unreleased 0.2.0, `deadline_ms` (on `ClientOptions` or the call options) sets a total deadline
+`deadline_ms` (on `ClientOptions` or the call options) sets a total deadline
 for one logical call, separate from the per-attempt `timeout_ms`. It is measured on a monotonic
 clock and covers authentication, idempotency-key reservation, every attempt (each one's
 `timeout_ms` is cut to the time left), retry waits, response bodies and verification; for `pages`,
@@ -228,7 +228,7 @@ thread that is waited for only until the deadline and never killed, so other cal
 shared refresh's result; it stays bounded by its own timeout, and a custom store that blocks keeps
 its thread busy. Default: no total deadline.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.new(max_response_bytes: ...)` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most

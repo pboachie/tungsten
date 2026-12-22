@@ -70,7 +70,7 @@ grant an exception. Anonymous HTTP requests remain supported.
 
 ## Browser OAuth authorization
 
-In unreleased 0.2.0, `OAuthFlow.AuthorizationUrl` synchronously returns a
+`OAuthFlow.AuthorizationUrl` synchronously returns a
 `Result<AuthorizationAttempt>` with a URL, opaque handle and lifetime. Supply
 `AuthorizationUrlParams.SessionBinding` from the owning authenticated session or
 callback listener, explicitly qualify provider S256 support, and choose
@@ -184,7 +184,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -195,7 +195,7 @@ object whose tag is missing, not a string or claimed by no other variant as the
 default variant; its own field types then apply. Without `defaultMapping`
 such an object is refused. A value that is not an object is always refused.
 
-In unreleased 0.2.0, `Deadline` (on `ClientOptions` or `CallOptions`, a `TimeSpan`) sets a total
+`Deadline` (on `ClientOptions` or `CallOptions`, a `TimeSpan`) sets a total
 deadline for one logical call, separate from the per-attempt `Timeout`. It is measured on a
 monotonic clock (`Stopwatch`) and covers authentication, idempotency-key reservation, every attempt
 (each one's `Timeout` is cut to the time left), retry waits, response bodies and verification; for
@@ -210,7 +210,7 @@ runs synchronously and is not interrupted, and a custom `HttpClient` handler tha
 cancellation can keep running after the deadline. The caller's `CancellationToken` is unchanged
 and still cancels at once. Default: no total deadline.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.MaxResponseBytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most
@@ -300,8 +300,8 @@ reconnects `MaxReconnects` times (3).
 
 - The default idempotency store is process-local (`MemoryIdempotencyStore`);
   `FileIdempotencyStore` (see Durable automatic keys) is the durable one.
-- `Tungsten.Runtime` 0.1.3 is published on NuGet. The unreleased 0.2.0 behavior
-  described here is available from source until a matching package is published.
+- `Tungsten.Runtime` is published on NuGet with each release. Use the version of
+  your compiler.
 
 ### Schema features and fallback types
 

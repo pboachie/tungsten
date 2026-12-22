@@ -92,7 +92,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -103,7 +103,7 @@ object whose tag is missing, not a string or claimed by no other variant as the
 default variant; its own field types then apply. Without `defaultMapping`
 such an object is refused. A value that is not an object is always refused.
 
-In unreleased 0.2.0, `deadline(Duration)` (on `ClientOptions.Builder` or `CallOptions.Builder`)
+`deadline(Duration)` (on `ClientOptions.Builder` or `CallOptions.Builder`)
 sets a total deadline for one logical call, separate from the per-attempt `timeout`. It is
 measured on `System.nanoTime` and covers authentication, idempotency-key reservation, every
 attempt (each one's `timeout` is cut to the time left), retry waits, response bodies and
@@ -118,7 +118,7 @@ when it returns rather than cut short: an OAuth token request the calling thread
 but a waiting caller stops at its deadline) and a custom `IdempotencyStore`. Such work stays
 bounded by its own timeout. Default: no total deadline.
 
-In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
+Ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.
 Set `ClientOptions.Builder.maxResponseBytes` to choose a finite client cap; the call option with the same
 native name overrides it. Omitted/null values inherit the default or client cap,
 not an unlimited mode. Values must be positive safe integers (at most

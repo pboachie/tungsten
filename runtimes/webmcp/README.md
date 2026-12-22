@@ -81,7 +81,7 @@ Use your application's browser session and API authorization. The API must enfor
 
 ## Limits
 
-In unreleased 0.2.0, `toolDeadlineMs` (a registration option of `register` and
+`toolDeadlineMs` (a registration option of `register` and
 `registerTungstenWebMcp`) gives each tool call a total deadline, passed to the
 client runtime as `deadlineMs`. It bounds authentication, every attempt, retry
 waits and a whole macro; a streamed call's deadline bounds connecting, while

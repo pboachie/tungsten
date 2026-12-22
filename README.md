@@ -388,7 +388,7 @@ output or exit code.
 ### Runtime packages
 
 For a published compiler release and generated client, choose the runtime for the
-output you use. These package versions were verified on October 20, 2026;
+output you use. The commands name the packages of release 0.2.0.
 Node 22+ is required for TypeScript/MCP, Python needs 3.10+, Java needs 17+,
 C# needs .NET 10, and Ruby needs 3.3+. Run Python installation commands in an
 activated virtual environment.

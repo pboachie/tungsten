@@ -73,7 +73,7 @@ Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 wildcards); a file part's own media type wins. Of the entry's `headers`, only
 those whose schema fixes one value (`const` or a one-value `enum`) are sent,
 on every part of the field; others are not, and neither is positional or
-nested multipart encoding. Unreleased 0.2.0 only.
+nested multipart encoding.
 
 The OAuth 2.0 device authorization flow (OpenAPI 3.2 `deviceAuthorization`) is
 not run by the client: configure the scheme with an access token obtained
@@ -94,7 +94,7 @@ applies. Transport, retries, validation and diagnostics are the Java runtime's.
   the same name) to change it; overflow returns `UNEXPECTED_RESPONSE`, code
   `RESPONSE_TOO_LARGE`. See the
   [Java limits](../java/README.md#limits) for the exact rules.
-- **Total deadline.** In unreleased 0.2.0, `deadline(...)` on the client or
+- **Total deadline.** `deadline(...)` on the client or
   call options builder bounds one logical call (a whole traversal, poll or
   macro) across authentication, retries and verification; expiry gives
   `DEADLINE_EXCEEDED`, and a mutation already sent `OUTCOME_UNKNOWN`. Pass a

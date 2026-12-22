@@ -603,7 +603,7 @@ pub(crate) const EXPLANATIONS: &[Explanation] = &[
         "Declare the schema of one event under the media type. Use a discriminator only if \
          it exists inside the JSON data; the SSE event name is separate. A raw data sentinel \
          can be declared with `x-tungsten-stream-done`. See the typed Python SSE recipe at \
-         https://github.com/pboachie/tungsten/tree/release/0.1.3/examples/typed-sse.",
+         https://github.com/pboachie/tungsten/tree/main/examples/typed-sse.",
     ),
     e(
         "TG0531",
