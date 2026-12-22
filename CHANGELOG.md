@@ -33,6 +33,18 @@ support them. Items marked experimental may change before they are promoted.
 - Matching compiler and runtime versions are required: generated packages now
   default to the 0.2.0 runtimes.
 
+### Known limitations
+
+- The idempotency stores have no size limit and never expire a key. A memory
+  store grows until the process ends, and a file store until its file is
+  removed. Removing it while the outcome of a call is unknown means a retry gets
+  a new key and can apply the effect twice.
+- With the `auto` policy, a call with the same arguments as an earlier one reuses
+  its key, so an API may treat a deliberate repeat, such as a second identical
+  order, as a duplicate. Pass a new idempotency key for each deliberate repeat.
+- Stored keys are separated by operation, not by account or server. Use a
+  separate store for each.
+
 ### Security
 
 Generated code and the compiler:
