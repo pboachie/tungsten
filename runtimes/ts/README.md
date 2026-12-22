@@ -279,7 +279,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retryRatio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retryReserve` (default 10), gains `retryRatio`
 per call (up to `retryReserve` + 100 × `retryRatio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `maxActiveTotal` and `maxStreamsTotal` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `maxActive` and `maxStreams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one

@@ -83,6 +83,66 @@ impl Prepared<'_> {
 }
 
 impl ClientCore {
+    /// Before a request is sent again whose earlier send was dropped by the
+    /// caller: when that send may have reached the server, a mutation without
+    /// replay protection is not repeated (the error), and one with it keeps
+    /// the unknown outcome in case the repeat is never sent.
+    pub(crate) fn resume_dropped(&self, prepared: &Prepared<'_>) -> Step<()> {
+        let attempts = prepared.unsettled.load(Ordering::Relaxed);
+        if attempts == 0 || !is_mutation(prepared.op) {
+            return Ok(());
+        }
+        let protected = has_replay_protection(prepared.op, prepared.key.as_deref());
+        let mut lost = crate::idempotency::lock(&prepared.lost);
+        let error = match lost.as_ref() {
+            Some(lost) => lost.error.clone(),
+            None => {
+                let key = prepared
+                    .key
+                    .as_deref()
+                    .map(|key| (key, prepared.key_header.as_str()));
+                let mut error = self.dropped_outcome(prepared.op, &prepared.args, key, attempts);
+                *error.diagnostic = scrub_diagnostic(*error.diagnostic, &prepared.secrets);
+                *lost = Some(Lost {
+                    error: error.clone(),
+                    read: None,
+                });
+                error
+            }
+        };
+        if protected { Ok(()) } else { Err(error) }
+    }
+
+    /// The outcome of a mutation whose `attempts`th attempt was dropped while
+    /// it was in flight; `key` is its idempotency key and that key's header.
+    pub(crate) fn dropped_outcome(
+        &self,
+        op: &OperationDescriptor,
+        args: &Map<String, Value>,
+        key: Option<(&str, &str)>,
+        attempts: u32,
+    ) -> Error {
+        let check = if has_replay_protection(op, key.map(|(key, _)| key)) {
+            None
+        } else {
+            self.outcome_check(op, args)
+        };
+        let ctx = CallContext {
+            api: &self.inner.api,
+            op,
+            key: key.map(|(key, _)| key),
+            key_header: key.map_or("", |(_, header)| header),
+            attempts,
+            check: check.as_ref(),
+            unreplayed: false,
+        };
+        fail(outcome_unknown(
+            &ctx,
+            "An earlier wait for the answer was dropped after the request was possibly sent.",
+            UnknownFields::default(),
+        ))
+    }
+
     pub(crate) fn check_send_deadline(
         &self,
         prepared: &Prepared<'_>,
@@ -273,6 +333,8 @@ impl ClientCore {
             };
             let mut uploading = upload.as_ref().map(crate::upload::UploadSource::attempt);
             let mut headers = real_headers.clone();
+            // Settled below by an answer; a send dropped before that is not.
+            let unsettled = prepared.unsettled.swap(attempts, Ordering::Relaxed);
             let mut outcome = attempt(
                 &self.inner.http,
                 &AttemptRequest {
@@ -449,6 +511,9 @@ impl ClientCore {
                 partial,
             } = error;
             let diagnostic = scrub_diagnostic(*diagnostic, &prepared.secrets);
+            if unprocessed || diagnostic.category != Category::OutcomeUnknown {
+                prepared.unsettled.store(unsettled, Ordering::Relaxed);
+            }
             if diagnostic.http_status == Some(401) {
                 self.forget_client_token(prepared).await;
             }
@@ -508,11 +573,15 @@ impl ClientCore {
                     }
                 }
             };
-            // Callers sharing a quota share one retry budget.
+            // Callers sharing a quota share one retry budget. An answer that
+            // asked for the attempt it refuses does not settle what became of
+            // an earlier one.
             if let Some(scheduler) = &self.inner.scheduler
                 && !scheduler.allow_retry(&self.scope_key(prepared))
             {
-                return Err(done(diagnostic, partial));
+                return Err(prepared
+                    .lost_outcome()
+                    .unwrap_or_else(|| done(diagnostic, partial)));
             }
             for m in &self.inner.middleware {
                 m.on_retry(&ctx, &diagnostic);

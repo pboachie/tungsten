@@ -1903,8 +1903,9 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         const random = typeof this.options.random === "function" ? bounded(this.options.random(), 0.5, 0, 1) : Math.random();
         delay = retries.jitter === "none" ? ceiling : retries.jitter === "equal" ? ceiling / 2 + (random * ceiling) / 2 : random * ceiling;
       }
-      // Callers sharing a quota share one retry budget.
-      if (this.#scheduler !== null && !this.#scheduler.allowRetry(this.#scopeKey(prepared.url))) return last();
+      // Callers sharing a quota share one retry budget. An answer that asked
+      // for the attempt it refuses does not settle what became of an earlier one.
+      if (this.#scheduler !== null && !this.#scheduler.allowRetry(this.#scopeKey(prepared.url))) return prepared.unknown ?? done();
       for (const m of this.#middleware()) {
         try {
           await m.onRetry?.(ctx, error);

@@ -66,7 +66,7 @@ pub(crate) fn json_doc(v: &Value, pretty: bool) -> String {
 
 /// `text` with its control characters (C0, DEL and C1) shown as `\u{..}`, so
 /// that text of a server cannot drive the terminal. Newlines and tabs stay.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() && !matches!(c, '\n' | '\t') {
@@ -165,7 +165,7 @@ fn category_name(d: &Diagnostic) -> String {
 /// The human form of a failed call, for standard error.
 pub(crate) fn error_human(d: &Diagnostic, style: Style) -> String {
     let mut head = format!("{} {}", style.red("error"), style.bold(&category_name(d)));
-    head.push_str(&format!(" · {}", d.operation));
+    head.push_str(&format!(" · {}", printable_line(&d.operation)));
     if let Some(status) = d.http_status {
         head.push_str(&format!(" · HTTP {status}"));
     }
@@ -256,17 +256,37 @@ pub(crate) fn preview_json(p: &PreviewResult) -> Map<String, Value> {
     m
 }
 
+/// [`human_value`] inside a preview, which escapes control characters in a
+/// pipe too: it describes a value, it is not the value.
+fn shown_value(v: &Value, style: Style) -> String {
+    human_value(
+        v,
+        Style {
+            terminal: true,
+            ..style
+        },
+    )
+}
+
 fn request_lines(r: &RenderedRequest, indent: &str, style: Style, lines: &mut Vec<String>) {
-    lines.push(format!("{indent}{} {}", r.method.as_str(), r.url));
+    lines.push(format!(
+        "{indent}{} {}",
+        r.method.as_str(),
+        printable_line(&r.url)
+    ));
     if !r.headers.is_empty() {
         lines.push(format!("{indent}headers"));
         for (k, v) in &r.headers {
-            lines.push(format!("{indent}  {k}: {v}"));
+            lines.push(format!(
+                "{indent}  {}: {}",
+                printable_line(k),
+                printable_line(v)
+            ));
         }
     }
     if !r.body.is_null() {
         lines.push(format!("{indent}body"));
-        for l in human_value(&r.body, style).lines() {
+        for l in shown_value(&r.body, style).lines() {
             lines.push(format!("{indent}  {l}"));
         }
     }
@@ -279,7 +299,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
         "{} · {} · {}",
         style.bold("Preview"),
         safety_name(p.safety),
-        p.operation
+        printable_line(&p.operation)
     )];
     match &p.steps {
         Some(steps) => {
@@ -296,7 +316,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
                     None => lines.push("     (arguments come from an earlier step)".into()),
                 }
                 for e in &s.effects {
-                    lines.push(format!("     • {e}"));
+                    lines.push(format!("     • {}", printable_line(e)));
                 }
             }
         }
@@ -305,7 +325,7 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
     if p.steps.is_none() && !p.effects.is_empty() {
         lines.push("  effects".into());
         for e in &p.effects {
-            lines.push(format!("    • {e}"));
+            lines.push(format!("    • {}", printable_line(e)));
         }
     } else if let Some(steps) = &p.steps
         && !p.effects.is_empty()
@@ -313,12 +333,12 @@ pub(crate) fn preview_human(p: &PreviewResult, rerun: Option<&str>, style: Style
     {
         lines.push("  effects".into());
         for e in &p.effects {
-            lines.push(format!("    • {e}"));
+            lines.push(format!("    • {}", printable_line(e)));
         }
     }
     if let Some(s) = &p.server_preview {
         lines.push("  server preview".into());
-        for l in human_value(s, style).lines() {
+        for l in shown_value(s, style).lines() {
             lines.push(format!("    {l}"));
         }
     }

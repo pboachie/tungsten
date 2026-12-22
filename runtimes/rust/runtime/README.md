@@ -193,7 +193,11 @@ deadline returns the last failure at once. When a retry of a mutation is
 interrupted, never reaches the server, abandons its upload, or gets a retryable
 answer whose wait would pass the deadline, the earlier attempt's
 `OUTCOME_UNKNOWN` is returned. A mutation whose event stream was cut off reports
-`OUTCOME_UNKNOWN` too when its reconnect is never sent. For `stream()` it bounds connecting
+`OUTCOME_UNKNOWN` too when its reconnect is never sent. When a `next()` of a
+stream or of pages is dropped while its request is being sent (a timeout or
+`select!` around it), the next one sends that request again with the same key; a
+mutation without replay protection is not repeated and reports
+`OUTCOME_UNKNOWN`. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout`). An OAuth token
 request runs as its own task: the call stops waiting for it at the deadline or
 when its future is dropped, but the request is not cancelled, so a shared
@@ -260,7 +264,8 @@ owned by the application and are not closed by the scheduler.
 Retries are not budgeted unless `retry_ratio` (0 to 1) is set: then each scope
 keeps a retry budget that starts at `retry_reserve` (default 10), gains `retry_ratio`
 per call (up to `retry_reserve` + 100 × `retry_ratio`) and loses one per retry. A retry
-the budget cannot pay for is not made; the call returns its last failure.
+the budget cannot pay for is not made; the call returns its last failure, or the
+earlier `OUTCOME_UNKNOWN` of a mutation one of whose attempts was lost.
 Optionally, `max_active_total` and `max_streams_total` cap ordinary requests and event streams in
 flight across every scope, on top of each scope's `max_active` and `max_streams` (default:
 no cap across scopes). Scopes waiting for that shared capacity take turns, one

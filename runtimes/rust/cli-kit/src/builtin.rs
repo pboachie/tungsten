@@ -124,7 +124,7 @@ pub(crate) fn operations(ctx: &mut Ctx<'_>) -> u8 {
     let tier = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
     for (i, ((_, _, safety, summary, _), path)) in rows.iter().zip(&paths).enumerate() {
         let tag = if i < ops_len { "" } else { " (macro)" };
-        ctx.out(&format!("{path:<width$}  {safety:<tier$}  {summary}{tag}"));
+        ctx.out_text(&format!("{path:<width$}  {safety:<tier$}  {summary}{tag}"));
     }
     exit::OK
 }
@@ -181,9 +181,9 @@ pub(crate) fn auth_status(
         .config_path
         .as_ref()
         .map_or("none".to_string(), |p| p.display().to_string());
-    ctx.out(&format!("profile    {}", settings.profile));
-    ctx.out(&format!("config     {config}"));
-    ctx.out(&format!(
+    ctx.out_text(&format!("profile    {}", settings.profile));
+    ctx.out_text(&format!("config     {config}"));
+    ctx.out_text(&format!(
         "base url   {} ({})",
         url.0.unwrap_or("not set"),
         url.1.name()
@@ -198,16 +198,16 @@ pub(crate) fn auth_status(
             .part
             .as_deref()
             .map_or(String::new(), |p| format!(" [{p}]"));
-        ctx.out(&format!(
+        ctx.out_text(&format!(
             "{}{part}: {state}; env {}, profile key {}",
             f.slot.scheme, f.slot.env, f.slot.profile_key
         ));
     }
     for line in crate::login::status_lines(&sessions.0, &sessions.1) {
-        ctx.out(&line);
+        ctx.out_text(&line);
     }
     for k in unknown {
-        ctx.out(&format!("unrecognized key in the profile: {k}"));
+        ctx.out_text(&format!("unrecognized key in the profile: {k}"));
     }
     exit::OK
 }

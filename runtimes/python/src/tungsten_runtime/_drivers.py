@@ -95,32 +95,48 @@ def _oversized_length(response: httpx.Response, maximum: int | None) -> bool:
 _ACCEPT_ENCODING = {"accept-encoding": "gzip, deflate"}
 
 
-def _refused_coding(response: httpx.Response) -> bool:
-    """Whether decoding the body could allocate far more than any limit: httpx
-    inflates a whole network chunk through every listed coding before the
-    runtime can count it, so stacked codings, and Brotli or Zstandard nobody
-    asked for, are refused unread."""
+#: Characters of a refused content coding shown in a message.
+_SHOWN_CODING = 64
+
+
+def _refused_coding(response: httpx.Response) -> str | None:
+    """The content coding, as text for a message, when decoding the body could
+    allocate far more than any limit: httpx inflates a whole network chunk
+    through every listed coding before the runtime can count it, so stacked
+    codings, and Brotli or Zstandard nobody asked for, are refused unread."""
     codings = [
         c.lower()
         for c in response.headers.get_list("content-encoding", split_commas=True)
         if c.strip() and c.strip().lower() != "identity"
     ]
-    if len(codings) != 1:
-        return len(codings) > 1
-    asked = response.request.headers.get("accept-encoding", "").lower()
-    return codings[0] in ("br", "zstd") and codings[0] not in {
-        item.split(";", 1)[0].strip() for item in asked.split(",")
-    }
+    if not codings:
+        return None
+    if len(codings) == 1:
+        asked = response.request.headers.get("accept-encoding", "").lower()
+        if codings[0] not in ("br", "zstd") or codings[0] in {
+            item.split(";", 1)[0].strip() for item in asked.split(",")
+        }:
+            return None
+    shown = ", ".join(c.strip() for c in codings)
+    if len(shown) > _SHOWN_CODING:
+        shown = f"{shown[:_SHOWN_CODING]}..."
+    # The header is the server's text: control and non-ASCII characters are escaped.
+    return f"the content coding {shown!a}"
 
 
-def _refused_unread(req: AttemptRequest, response: httpx.Response) -> bool:
-    """Whether an answer with a body is refused as oversized by its headers.
-    HEAD, 204 and 304 have none on the wire; a 205 should not have one, so its
-    length alone does not count, but a body it does have is read."""
-    if req.method == "HEAD" or response.status_code in (204, 304):
-        return False
-    return _refused_coding(response) or (
-        response.status_code != 205 and _oversized_length(response, req.max_response_bytes)
+def _has_body(req: AttemptRequest, response: httpx.Response) -> bool:
+    """HEAD, 204 and 304 answers have no body on the wire."""
+    return req.method != "HEAD" and response.status_code not in (204, 304)
+
+
+def _refused_length(req: AttemptRequest, response: httpx.Response) -> bool:
+    """Whether an answer with a body is refused as oversized by its length. A
+    205 should not have one, so its length alone does not count, but a body it
+    does have is read."""
+    return (
+        _has_body(req, response)
+        and response.status_code != 205
+        and _oversized_length(response, req.max_response_bytes)
     )
 
 
@@ -952,18 +968,20 @@ class SyncDriver:
         if time.monotonic() >= deadline:
             response.close()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response) and not _refused_coding(response):
+        coding = _refused_coding(response)
+        if _hands_over(req.stream, req.method, response) and coding is None:
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
             return Streaming(response.status_code, _headers(response), SyncStream(response, body_deadline))
         maximum = req.max_response_bytes
+        refused = coding if _has_body(req, response) else None
         try:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
             size = 0
             try:
-                if _refused_unread(req, response):
+                if refused is not None or _refused_length(req, response):
                     failure = "oversized"
                 else:
                     for chunk in response.iter_bytes():
@@ -982,7 +1000,12 @@ class SyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure, size
+                response.status_code,
+                _headers(response),
+                None if failure else b"".join(chunks),
+                failure,
+                size,
+                refused if failure == "oversized" else None,
             )
         finally:
             response.close()
@@ -1214,12 +1237,14 @@ class AsyncDriver:
         if time.monotonic() >= deadline:
             await response.aclose()
             return TimedOut()
-        if _hands_over(req.stream, req.method, response) and not _refused_coding(response):
+        coding = _refused_coding(response)
+        if _hands_over(req.stream, req.method, response) and coding is None:
             body_deadline = (
                 req.deadline_ms / 1000 if req.stream == "bytes" and req.deadline_ms is not None else None
             )
             return Streaming(response.status_code, _headers(response), _AsyncStream(response, body_deadline))
         maximum = req.max_response_bytes
+        refused = coding if _has_body(req, response) else None
         try:
             chunks: list[bytes] = []
             failure: Literal["timeout", "broken", "oversized"] | None = None
@@ -1228,7 +1253,7 @@ class AsyncDriver:
 
             async def read_body() -> Literal["oversized"] | None:
                 nonlocal size
-                if _refused_unread(req, response):
+                if refused is not None or _refused_length(req, response):
                     return "oversized"
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
@@ -1246,7 +1271,12 @@ class AsyncDriver:
             if time.monotonic() >= deadline and failure != "oversized":
                 failure = "timeout"
             return Answered(
-                response.status_code, _headers(response), None if failure else b"".join(chunks), failure, size
+                response.status_code,
+                _headers(response),
+                None if failure else b"".join(chunks),
+                failure,
+                size,
+                refused if failure == "oversized" else None,
             )
         finally:
             await response.aclose()

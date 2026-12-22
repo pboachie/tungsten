@@ -33,7 +33,8 @@ export interface SchedulerOptions {
   /** Retries per call a scope may spend over time, shared by every caller
    * of the scope (0 to 1). Each call adds this much to the scope's retry
    * budget and each retry spends 1; a retry the budget cannot pay for is not
-   * made and the call returns its last failure. Default: retries are not
+   * made and the call returns its last failure (for a mutation with a lost
+   * attempt, that attempt's OUTCOME_UNKNOWN). Default: retries are not
    * budgeted. */
   retryRatio?: number;
   /** Retries a scope's budget holds before any call added to it, and the
