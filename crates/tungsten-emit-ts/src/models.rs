@@ -250,7 +250,7 @@ impl<'p, 'a> TypeCx<'p, 'a> {
         let d = u.discriminator.as_ref()?;
         if is_default(u, v) {
             // The default variant (OpenAPI 3.2 `defaultMapping`) takes any
-            // tag the other variants do not claim.
+            // tag the other variants do not claim, or none.
             return None;
         }
         let prop = d.property.as_str();
@@ -414,7 +414,7 @@ impl<'p, 'a> TypeCx<'p, 'a> {
                     && is_default(u, v)
                 {
                     return format!(
-                        "{base}.and(z.object({{ {}: z.unknown().refine((t) => typeof t !== \"string\" || ![{}].includes(t)) }}))",
+                        "{base}.and(z.object({{ {}: z.unknown().refine((t) => typeof t !== \"string\" || ![{}].includes(t)).exactOptional() }}))",
                         prop_key(&d.property),
                         claimed_tags(u)
                             .iter()

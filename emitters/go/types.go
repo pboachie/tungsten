@@ -262,14 +262,14 @@ func structTag(tag string) string {
 	return "`" + text + "`"
 }
 
-// fieldTag is the tag of a record field; a name that no tag can express is
-// reported once.
-func (g *gen) fieldTag(f *Field, omitEmpty bool) string {
+// fieldTag is the tag of a field of the Go type owner; a name that no tag can
+// express is reported once.
+func (g *gen) fieldTag(owner string, f *Field, omitEmpty bool) string {
 	tag, ok := jsonTag(f.WireName, omitEmpty)
 	if !ok && !g.untagged[f] {
 		g.untagged[f] = true
 		g.diags = append(g.diags, diagnostic{Code: "GO007", Severity: "warning",
-			Message: fmt.Sprintf("property %q cannot be named in a Go struct tag; its field is not read or written by encoding/json", f.WireName),
+			Message: fmt.Sprintf("property %q of %s cannot be named in a Go struct tag; its field is not read or written by encoding/json", f.WireName, owner),
 			Help:    "Pass the member through Client.Invoke with a map, or read it from Response.Raw."})
 	}
 	return tag
@@ -290,19 +290,19 @@ func (g *gen) fieldPlans(t *goType) []fieldPlan {
 		patch := false
 		switch f.Presence {
 		case "required":
-			typ, tag = base, g.fieldTag(f, false)
+			typ, tag = base, g.fieldTag(t.name, f, false)
 			if g.recursiveRef(&f.Ty) {
 				typ = "*" + base
 			}
 		case "required_nullable":
-			typ, tag = base, g.fieldTag(f, false)
+			typ, tag = base, g.fieldTag(t.name, f, false)
 			if !pointerLike(base) {
 				typ = "*" + base
 			}
 		case "optional_nullable":
-			typ, tag, patch = "*tungsten.Patch["+base+"]", g.fieldTag(f, true), true
+			typ, tag, patch = "*tungsten.Patch["+base+"]", g.fieldTag(t.name, f, true), true
 		default:
-			typ, tag = base, g.fieldTag(f, true)
+			typ, tag = base, g.fieldTag(t.name, f, true)
 			if base != "json.RawMessage" && !strings.HasPrefix(base, "*") {
 				typ = "*" + base
 			}

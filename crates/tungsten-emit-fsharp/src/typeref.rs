@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tungsten_emit::sdk::{AllOfPlan, EnumPlan, NamerOptions, Scope, TypeKind, UnionPlan};
-use tungsten_ir::{Presence, Primitive, Shape, TypeId, TypeRef};
+use tungsten_ir::{Additional, Presence, Primitive, Shape, TypeId, TypeRef};
 
 use crate::Ctx;
 use crate::fs;
@@ -48,7 +48,11 @@ pub enum Fk {
     Any,
     /// A generated model, by its name as written from the referencing
     /// namespace.
-    Named(String),
+    Named {
+        name: String,
+        /// In an expression the name means a union case ([`Ctx::shadowed`]).
+        shadowed: bool,
+    },
     List(Box<Ft>),
     Map(Box<Ft>),
 }
@@ -82,7 +86,7 @@ impl Ft {
             Fk::Bytes => "byte[]".into(),
             Fk::Binary => "Binary".into(),
             Fk::Any => "JsonNode".into(),
-            Fk::Named(name) => name.clone(),
+            Fk::Named { name, .. } => name.clone(),
             Fk::List(item) => format!("{} list", item.ty()),
             Fk::Map(value) => format!("Map<string, {}>", value.ty()),
         }
@@ -324,6 +328,77 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether the qualified name of a model means a union case where an
+    /// expression is expected: F# looks a name up among the cases of the
+    /// namespace's unions before its types, `RequireQualifiedAccess` or not.
+    /// Such a model is only named where a type is expected.
+    pub fn shadowed(&self, id: &TypeId, from: Option<&str>) -> bool {
+        let ns = self.type_ns(id);
+        from != Some(ns.as_str()) && self.model_cases.contains(&(ns, self.model_name(id)))
+    }
+
+    /// The (F# namespace, name) of every union case the models declare.
+    pub fn placed_cases(&self) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for (id, t) in &self.plan.types {
+            if !self.has_model(id) {
+                continue;
+            }
+            let cases = match self.ir.types.get(id).map(|t| &t.shape) {
+                Some(Shape::Enum { values, .. }) => {
+                    let mut cases = self.enum_cases(id, values.len());
+                    cases.push("Unknown".into());
+                    cases
+                }
+                Some(Shape::Union(u)) => self.union_cases(id, u.variants.len()),
+                // A closed record without fields is a one-case union.
+                _ if self.is_unit(&t.kind, id) => vec![self.model_name(id)],
+                _ => continue,
+            };
+            let ns = self.type_ns(id);
+            out.extend(cases.into_iter().map(|c| (ns.clone(), c)));
+        }
+        out
+    }
+
+    /// The case names of a union, in variant order.
+    pub fn union_cases(&self, id: &TypeId, count: usize) -> Vec<String> {
+        Self::cases(self.names.union_variants.get(id), "Variant", count)
+    }
+
+    /// The case names of an enum's values, in order.
+    pub fn enum_cases(&self, id: &TypeId, count: usize) -> Vec<String> {
+        Self::cases(self.names.enum_variants.get(id), "Value", count)
+    }
+
+    fn cases(names: Option<&Vec<String>>, fallback: &str, count: usize) -> Vec<String> {
+        let mut taken: Vec<String> = CASE_NAMES
+            .iter()
+            .chain(fs::RECORD_MEMBERS)
+            .map(|s| s.to_string())
+            .collect();
+        (0..count)
+            .map(|i| {
+                let base = names
+                    .and_then(|n| n.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{fallback}{i}"));
+                fs::unique(fs::case_name(base), &mut taken)
+            })
+            .collect()
+    }
+
+    /// Whether a model is a closed record without fields.
+    fn is_unit(&self, kind: &TypeKind, id: &TypeId) -> bool {
+        match kind {
+            TypeKind::AllOf(AllOfPlan::Merged { fields, closed }) => *closed && fields.is_empty(),
+            _ => matches!(
+                self.ir.types.get(id).map(|t| &t.shape),
+                Some(Shape::Record { fields, additional: Additional::Closed }) if fields.is_empty()
+            ),
+        }
+    }
+
     /// The F# type of a type reference written in the F# namespace `from`.
     pub fn ft(&self, ty: &TypeRef, from: Option<&str>) -> Ft {
         let mut active = BTreeSet::new();
@@ -349,7 +424,10 @@ impl Ctx<'_> {
                         active.remove(id);
                         out
                     }
-                    _ if self.has_model(id) => Ft::of(Fk::Named(self.model_ref(id, from))),
+                    _ if self.has_model(id) => Ft::of(Fk::Named {
+                        name: self.model_ref(id, from),
+                        shadowed: self.shadowed(id, from),
+                    }),
                     _ => Ft::any(),
                 }
             }

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use tungsten_emit::{Writer, comment_text};
+use tungsten_emit::{Writer, comment_text, json_string};
 use tungsten_ir::Doc;
 
 /// Line length the generated packages declare for ruff; import lines
@@ -16,7 +16,7 @@ pub(crate) const LINE_LENGTH: usize = 110;
 /// A double-quoted Python string literal. JSON string escapes (`\"`, `\\`,
 /// `\n`, `\uXXXX`) are valid Python escapes with the same meaning.
 pub(crate) fn string_lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    json_string(s)
 }
 
 /// A JSON value as a Python expression (compact, one line): `None`,

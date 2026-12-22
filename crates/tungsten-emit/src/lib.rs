@@ -46,7 +46,10 @@ pub use output::{
 };
 pub use prepared::PreparedGeneration;
 pub use staging::{OutputStaging, StagedFile, StagedOutput, StagingLimits};
-pub use writer::{CommentStyle, Writer, comment_text, is_bidi_control, one_line, xml_comment};
+pub use writer::{
+    CommentStyle, Writer, comment_text, is_bidi_control, js_key, js_value, json_string, one_line,
+    xml_comment,
+};
 
 /// Options for one target, from `tungsten.yml` `targets.<name>`.
 #[derive(Debug, Clone)]

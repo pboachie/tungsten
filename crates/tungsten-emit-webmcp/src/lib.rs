@@ -8,7 +8,7 @@ mod package;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tungsten_core::{Diagnostic, Diagnostics};
-use tungsten_emit::{Emitter, FileSet, TargetConfig};
+use tungsten_emit::{Emitter, FileSet, TargetConfig, js_value};
 use tungsten_ir::Ir;
 
 pub use options::Options;
@@ -124,7 +124,7 @@ pub fn generate(ir: &Ir, options: &Options) -> Vec<(String, String)> {
         ("tsconfig.json".into(), package::tsconfig_json()),
     ];
     let (catalog, _) = tungsten_emit::tool_catalog::build(ir);
-    files.push(("src/catalog.ts".into(), format!("/** Transport-neutral discovery data; no client or registration imports. */\nexport const catalog = {} as const;\n", package::json_text(&serde_json::to_value(&catalog).unwrap_or_default()).trim_end())));
+    files.push(("src/catalog.ts".into(), format!("/** Transport-neutral discovery data; no client or registration imports. */\nexport const catalog = {} as const;\n", js_value(&serde_json::to_value(&catalog).unwrap_or_default()))));
     files.extend(group_files(ir, options, &catalog));
     files
 }
@@ -246,7 +246,7 @@ fn group_files(
         if !macros.is_empty() {
             module.push_str("import { macroDescriptors } from \"./macros.js\";\n");
         }
-        module.push_str(&format!("\nexport const manifest: WebMcpManifest = {};\n\n/** Instantiate only this group's descriptor graph. No registration side effects. */\nexport function createScope(client: ClientOptions = {{}}): WebMcpScope {{\n  return {{ core: new ClientCore(api, {{ ...client, operations }}), manifest", package::json_text(&manifest).trim_end()));
+        module.push_str(&format!("\nexport const manifest: WebMcpManifest = {};\n\n/** Instantiate only this group's descriptor graph. No registration side effects. */\nexport function createScope(client: ClientOptions = {{}}): WebMcpScope {{\n  return {{ core: new ClientCore(api, {{ ...client, operations }}), manifest", js_value(&manifest)));
         if !macros.is_empty() {
             module.push_str(
                 ", macros: Object.fromEntries(macroDescriptors.map(macro => [macro.name, macro]))",

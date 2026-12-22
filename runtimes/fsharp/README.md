@@ -36,6 +36,11 @@ Compatibility helpers retain application-owned custom-scheme policy.
 
 ## Limits
 
+F# reads a qualified name in an expression as a union case before a type, so
+where a union has a case with the name of a model (`Pet.Cat` and `Cat`),
+`Models.Cat.FromJson(node, decoder)` does not compile. Write
+`Codec.model<Models.Cat> node decoder`, as the generated code does.
+
 Multipart bodies: a field whose OpenAPI `encoding` entry declares a
 `contentType` is sent with that media type (the first entry without
 wildcards); a file part's own media type wins. Of the entry's `headers`, only

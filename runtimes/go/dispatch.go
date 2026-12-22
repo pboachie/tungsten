@@ -286,9 +286,12 @@ func FindMacro(macros []*MacroDescriptor, name string) *MacroDescriptor {
 	return nil
 }
 
-// DecodeArgs decodes an arguments object into a request struct, refusing
-// unknown members; false when it does not decode (the caller then calls
-// the core with the raw arguments, so pre-flight validation reports it).
+// DecodeArgs decodes an arguments object into a request struct; false when it
+// does not decode or the struct does not hold exactly the same arguments: an
+// unknown member, a member no struct tag can name, an explicit null or a
+// missing required member that encoding/json turns into a zero value. The
+// caller then calls the core with the raw arguments, so nothing is dropped or
+// made up and pre-flight validation reports what is wrong.
 func DecodeArgs(args any, out any) bool {
 	converted, err := FromGo(args)
 	if err != nil {
@@ -299,5 +302,9 @@ func DecodeArgs(args any, out any) bool {
 	}
 	dec := json.NewDecoder(strings.NewReader(JSONText(converted)))
 	dec.DisallowUnknownFields()
-	return dec.Decode(out) == nil
+	if dec.Decode(out) != nil {
+		return false
+	}
+	kept, err := FromGo(out)
+	return err == nil && CanonicalJSON(kept) == CanonicalJSON(converted)
 }
