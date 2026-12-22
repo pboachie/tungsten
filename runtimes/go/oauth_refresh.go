@@ -109,7 +109,8 @@ func (c *ClientCore) managedStoredToken(ctx context.Context, scheme string, forc
 		if !c.oauthCurrent(scheme, result.version) {
 			// No token was handed out yet, so one that another refresh of the
 			// same login replaced is read again; a logout or new login refuses.
-			if !force && reads < maxOAuthRereads && time.Now().Before(limit) && c.oauthSameLogin(scheme, origin) {
+			// An explicit Refresh, which names no rejected token, refuses too.
+			if (!force || rejected != "") && reads < maxOAuthRereads && time.Now().Before(limit) && c.oauthSameLogin(scheme, origin) {
 				continue
 			}
 			return StoredToken{}, oauthChanged()

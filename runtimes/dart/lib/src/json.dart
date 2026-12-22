@@ -244,6 +244,11 @@ abstract final class Json {
       }
       out.write(']');
     } else if (value is Map) {
+      final binary = canonical ? Binary.tryFrom(value) : null;
+      if (binary != null) {
+        _writeBinary(out, binary, true);
+        return;
+      }
       final keys = [for (final k in value.keys) '$k'];
       if (canonical) keys.sort();
       out.write('{');

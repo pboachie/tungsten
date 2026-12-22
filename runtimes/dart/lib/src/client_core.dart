@@ -663,7 +663,8 @@ final class ClientCore {
   }
 
   /// Sends a request whose stored OAuth2 token was rejected (401) once more
-  /// with the refreshed token.
+  /// with the refreshed token. A refresh that the call deadline stopped says
+  /// nothing about an earlier attempt whose outcome is unknown.
   Future<Result<Object?>> _resendRejected(
     _Prepared p,
     Err<Object?> rejected,
@@ -677,7 +678,8 @@ final class ClientCore {
       _refreshAfterRejection(scheme, current.substring(7)),
       opts,
     );
-    if (!refreshed || token == null) return rejected;
+    if (!refreshed) return p.lost ?? rejected;
+    if (token == null) return rejected;
     p.headers.set('Authorization', 'Bearer $token', true);
     p.secrets.add(token);
     return _sendRequest(p, opts);

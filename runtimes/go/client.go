@@ -324,7 +324,9 @@ func (c *ClientCore) callWithPages(ctx context.Context, op *OperationDescriptor,
 }
 
 // resendRejected sends a request whose stored OAuth2 token was rejected
-// (401) once more with the refreshed token.
+// (401) once more with the refreshed token. A refresh that the caller or the
+// call deadline stopped says nothing about an earlier attempt whose outcome is
+// unknown.
 func (c *ClientCore) resendRejected(ctx context.Context, p *prepared, rejected *Error, opts CallOptions) (*Outcome, *Error) {
 	scheme := p.oauth
 	p.oauth = ""
@@ -334,6 +336,9 @@ func (c *ClientCore) resendRejected(ctx context.Context, p *prepared, rejected *
 	}
 	token, ok := c.refreshAfterRejection(ctx, scheme, strings.TrimPrefix(current, "Bearer "))
 	if !ok {
+		if p.lost != nil && ctx.Err() != nil {
+			return nil, p.lost
+		}
 		return nil, rejected
 	}
 	p.headers.set("Authorization", "Bearer "+token, true)

@@ -545,25 +545,30 @@ final class OAuthSessions {
         }
     }
 
-    /**
-     * No token was handed out yet, so an ordinary acquisition that only a refresh of the same login overtook
-     * reads the store again within its time; a logout or a new login refuses it.
-     */
     Auth.Token storedToken(String scheme, boolean force) {
+        return storedToken(scheme, force, null);
+    }
+
+    /**
+     * No token was handed out yet, so an acquisition that only a refresh of the same login overtook reads the
+     * store again within its time; a logout or a new login refuses it. An explicit refresh ({@code force}
+     * without a rejected token) is refused too.
+     */
+    private Auth.Token storedToken(String scheme, boolean force, String rejected) {
         long started = System.nanoTime();
         try {
             requireScheme(scheme);
             Login origin = login(scheme);
             for (int reads = 0; ; reads++) {
                 Auth.Token token;
-                try (TokenJob job = new TokenJob(started)) { token = storedTokenOwned(scheme, force, job); }
-                if (token != SUPERSEDED || force || reads == MAX_REREADS || !login(scheme).equals(origin)) return token;
+                try (TokenJob job = new TokenJob(started)) { token = storedTokenOwned(scheme, force, rejected, job); }
+                if (token != SUPERSEDED || force && rejected == null || reads == MAX_REREADS || !login(scheme).equals(origin)) return token;
             }
         }
         catch (RuntimeException failure) { return Auth.Token.failed("OAuth token admission, storage or refresh did not complete within its bounds."); }
     }
 
-    private Auth.Token storedTokenOwned(String scheme, boolean force, TokenJob job) {
+    private Auth.Token storedTokenOwned(String scheme, boolean force, String rejected, TokenJob job) {
         Version seen = version(scheme);
         TokenStore.StoredToken stored = readTokenOwned(scheme, job);
         if (!job.timely()) return changed();
@@ -575,7 +580,7 @@ final class OAuthSessions {
         catch (RuntimeException failure) { return changed(); }
         if (!job.timely()) return changed();
         if (!current(scheme, seen)) return SUPERSEDED;
-        if (fresh && !force) return Auth.Token.of(stored.accessToken());
+        if (fresh && !force || rejected != null && !rejected.equals(stored.accessToken())) return Auth.Token.of(stored.accessToken());
         FlightKey key = new FlightKey(scheme, seen);
         CompletableFuture<RefreshResult> flight;
         boolean owner = false;
@@ -633,21 +638,9 @@ final class OAuthSessions {
         } catch (ExecutionException | TimeoutException failure) { return changed(); }
     }
 
+    /** The token to use instead of one the server rejected, or null when there is none. */
     String refreshAfterRejection(String scheme, String rejected) {
-        try (TokenJob job = new TokenJob()) {
-            requireScheme(scheme);
-            return refreshAfterRejectionOwned(scheme, rejected, job);
-        }
-        catch (RuntimeException failure) { return null; }
-    }
-
-    private String refreshAfterRejectionOwned(String scheme, String rejected, TokenJob job) {
-        Version seen = version(scheme);
-        TokenStore.StoredToken stored = readTokenOwned(scheme, job);
-        if (stored == null || !job.timely() || !current(scheme, seen)) return null;
-        if (!stored.accessToken().equals(rejected)) return stored.accessToken();
-        if (stored.refreshToken() == null || stored.refreshToken().isEmpty()) return null;
-        Auth.Token token = storedTokenOwned(scheme, true, job);
+        Auth.Token token = storedToken(scheme, true, rejected);
         return token.failure() == null ? token.value() : null;
     }
 

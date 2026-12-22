@@ -155,6 +155,9 @@ module Tungsten
           end
           out << "]"
         when Hash
+          bin = canonical ? binary_of(value) : UNSET
+          return write_binary(out, bin, true) unless UNSET.equal?(bin)
+
           keys = value.keys.map(&:to_s)
           keys = keys.sort_by { |k| k.encode(Encoding::UTF_16BE).bytes } if canonical
           out << "{"

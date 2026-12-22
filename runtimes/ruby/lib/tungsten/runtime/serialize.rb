@@ -225,9 +225,31 @@ module Tungsten
         out
       end
 
-      # The form fields as shown: every value sent, a repeated key as an array.
-      def form_display(pairs)
-        pairs.group_by(&:first).transform_values { |list| list.length == 1 ? list[0][1] : list.map(&:last) }
+      # The form fields that are sent, still structured, so that redaction
+      # reaches values inside objects and arrays.
+      def sent_form(value)
+        value.transform_values { |item| item.is_a?(Array) ? item.compact : item }.reject { |_, item| item.nil? || item == [] }
+      end
+
+      # Redacted form fields as shown: each value as text, a repeated key as an
+      # array of every value sent.
+      def shown_form(redacted)
+        return redacted unless redacted.is_a?(Hash)
+
+        redacted.transform_values do |item|
+          next scalar(item) unless item.is_a?(Array)
+
+          item.length == 1 ? scalar(item[0]) : item.map { |x| scalar(x) }
+        end
+      end
+
+      # Redacted multipart fields as shown: objects as they are, other values
+      # as text.
+      def shown_parts(redacted)
+        return redacted unless redacted.is_a?(Hash)
+
+        part = ->(x) { x.is_a?(Hash) ? x : scalar(x) }
+        redacted.transform_values { |item| item.is_a?(Array) ? item.map(&part) : part.call(item) }
       end
 
       # Encode a body per its descriptor; a SerializationError when the value
@@ -243,7 +265,7 @@ module Tungsten
           return pairs if pairs.is_a?(SerializationError)
 
           text = pairs.map { |k, v| "#{encode_form_component(k)}=#{encode_form_component(v)}" }.join("&")
-          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: redact.call(form_display(pairs)),
+          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: shown_form(redact.call(sent_form(value))),
                       hashed: text.b)
         when "multipart" then multipart(value, redact, desc.parts, desc.part_headers)
         when "bytes"
@@ -316,16 +338,16 @@ module Tungsten
             elsif declared
               parts << Part.new(name: k, kind: :json, text: declared_json ? Json.text(x) : scalar(x), data: nil,
                                 filename: nil, content_type: declared, headers: headers)
-              shown << scalar(x)
+              shown << x
             else
               parts << Part.new(name: k, kind: :text, text: scalar(x), data: nil, filename: nil, content_type: nil,
                                 headers: headers)
-              shown << scalar(x)
+              shown << x
             end
           end
           display[k] = item.is_a?(Array) ? shown : shown.first
         end
-        Encoded.new(empty: false, bytes: nil, parts: parts, content_type: nil, display: redact.call(display),
+        Encoded.new(empty: false, bytes: nil, parts: parts, content_type: nil, display: shown_parts(redact.call(display)),
                     hashed: Json.canonical(value).b)
       end
 

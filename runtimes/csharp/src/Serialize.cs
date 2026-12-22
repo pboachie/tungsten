@@ -427,6 +427,60 @@ internal static class Serialize
         return outList;
     }
 
+    /// <summary>The form fields that are sent, still structured, so that redaction reaches values inside objects and arrays.</summary>
+    private static JsonObject SentForm(JsonObject o)
+    {
+        var fields = new JsonObject();
+        foreach (var kv in o)
+        {
+            if (kv.Value is JsonArray list)
+            {
+                var kept = new JsonArray();
+                foreach (var x in list.Where(x => !Json.IsNull(x)))
+                {
+                    Json.Add(kept, x);
+                }
+                if (kept.Count > 0)
+                {
+                    fields[kv.Key] = kept;
+                }
+            }
+            else if (!Json.IsNull(kv.Value))
+            {
+                fields[kv.Key] = Json.Copy(kv.Value);
+            }
+        }
+        return fields;
+    }
+
+    /// <summary>Redacted form fields as shown: each value as text, a repeated key as an array of every value sent.</summary>
+    private static JsonNode? ShownForm(JsonNode? redacted) => ShownFields(redacted, x => JsonValue.Create(Util.Scalar(x)), true);
+
+    /// <summary>Redacted multipart fields as shown: objects as they are, other values as text.</summary>
+    private static JsonNode? ShownParts(JsonNode? redacted) =>
+        ShownFields(redacted, x => x is JsonObject ? Json.Copy(x) : JsonValue.Create(Util.Scalar(x)), false);
+
+    private static JsonNode? ShownFields(JsonNode? redacted, Func<JsonNode?, JsonNode?> show, bool unwrap)
+    {
+        if (redacted is not JsonObject o)
+        {
+            return redacted;
+        }
+        var shown = new JsonObject();
+        foreach (var kv in o)
+        {
+            if (kv.Value is JsonArray list && !(unwrap && list.Count == 1))
+            {
+                shown[kv.Key] = new JsonArray(list.Select(show).ToArray());
+            }
+            else
+            {
+                shown[kv.Key] = show(kv.Value is JsonArray only ? only[0] : kv.Value);
+            }
+        }
+        return shown;
+    }
+
     private static string BinaryDisplay(int n, string? media) =>
         string.IsNullOrEmpty(media) ? $"<{n} bytes>" : $"<{n} bytes of {media}>";
 
@@ -472,16 +526,9 @@ internal static class Serialize
             case "form":
                 {
                     var pairs = FormPairs(v, parameter);
-                    var raw = new JsonObject();
-                    foreach (var field in pairs.GroupBy(p => p.K, StringComparer.Ordinal))
-                    {
-                        // A repeated key is shown as an array of every value sent.
-                        var values = field.Select(p => (JsonNode?)p.V).ToArray();
-                        raw[field.Key] = values.Length == 1 ? values[0] : new JsonArray(values);
-                    }
                     var text = string.Join("&", pairs.Select(p => FormComponent(p.K) + "=" + FormComponent(p.V)));
                     var bytes = Util.Utf8.GetBytes(text);
-                    return new EncodedBody { Payload = new Payload { Bytes = bytes }, ContentType = media, Display = redact(raw), Hashed = bytes };
+                    return new EncodedBody { Payload = new Payload { Bytes = bytes }, ContentType = media, Display = ShownForm(redact(SentForm((JsonObject)v!))), Hashed = bytes };
                 }
             case "multipart":
                 {
@@ -525,12 +572,12 @@ internal static class Serialize
                             else if (declared is not null)
                             {
                                 parts.Add(new MultipartPart(kv.Key, PartKind.Json, declaredJson ? Json.Text(x) : Util.Scalar(x), System.Array.Empty<byte>(), "", declared, headers));
-                                shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
+                                Json.Add(shown, x);
                             }
                             else
                             {
                                 parts.Add(new MultipartPart(kv.Key, PartKind.Text, Util.Scalar(x), System.Array.Empty<byte>(), "", "", headers));
-                                shown.Add((JsonNode?)JsonValue.Create(Util.Scalar(x)));
+                                Json.Add(shown, x);
                             }
                         }
                         if (isArray)
@@ -549,7 +596,7 @@ internal static class Serialize
                     return new EncodedBody
                     {
                         Payload = new Payload { Multipart = parts },
-                        Display = redact(display),
+                        Display = ShownParts(redact(display)),
                         Hashed = Util.Utf8.GetBytes(Json.Canonical(v)),
                     };
                 }

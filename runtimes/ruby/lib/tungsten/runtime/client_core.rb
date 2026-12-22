@@ -285,7 +285,8 @@ module Tungsten
       end
 
       # Send a request whose stored OAuth2 token was rejected (401) once more
-      # with the refreshed token.
+      # with the refreshed token. A refresh that the call deadline stopped says
+      # nothing about an earlier attempt whose outcome is unknown.
       def resend_rejected(p, rejected, opts)
         scheme = p.oauth
         p.oauth = nil
@@ -293,7 +294,8 @@ module Tungsten
         return rejected unless current&.start_with?("Bearer ")
 
         token = until_deadline(opts) { refresh_after_rejection(scheme, current.delete_prefix("Bearer ")) }
-        return rejected if DEADLINE_EXPIRED.equal?(token) || !token
+        return p.lost || rejected if DEADLINE_EXPIRED.equal?(token)
+        return rejected unless token
 
         p.headers.set("Authorization", "Bearer #{token}", true)
         p.secrets << token

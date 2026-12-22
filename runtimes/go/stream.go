@@ -169,7 +169,7 @@ func (s *EventStream) Next(ctx context.Context) bool {
 				s.state = 2
 				return false
 			}
-			open, err := s.core.openStream(withConnectDeadline(ctx, s.deadline), s.op, s.spec, s.args, s.opts, nil)
+			open, err := s.core.openStream(withConnectDeadline(ctx, s.deadline), s.op, s.spec, s.args, s.opts, nil, nil)
 			if err != nil {
 				return s.fail(err)
 			}
@@ -245,7 +245,7 @@ func (s *EventStream) Next(ctx context.Context) bool {
 			}
 			return s.fail(s.core.interrupted(s.op, o, why))
 		}
-		fresh, err := s.core.reconnect(withConnectDeadline(ctx, s.deadline), s.op, s.spec, s.args, s.opts, o)
+		fresh, err := s.core.reconnect(withConnectDeadline(ctx, s.deadline), s.op, s.spec, s.args, s.opts, o, why)
 		if s.cancelled.Load() {
 			if fresh != nil {
 				fresh.body.close()
@@ -375,7 +375,10 @@ func withStreamFlag(op *OperationDescriptor, spec *StreamDescriptor, args any) a
 	return out
 }
 
-func (c *ClientCore) openStream(ctx context.Context, op *OperationDescriptor, spec *StreamDescriptor, args any, opts CallOptions, resumeFrom *string) (*openStream, *Error) {
+// openStream prepares and sends a stream request. cut is how the stream of a
+// mutation ended when this reconnects it; it is returned when the reconnect
+// is never sent.
+func (c *ClientCore) openStream(ctx context.Context, op *OperationDescriptor, spec *StreamDescriptor, args any, opts CallOptions, resumeFrom *string, cut *Error) (*openStream, *Error) {
 	headers := map[string]string{}
 	accept := ""
 	for _, layer := range []struct {
@@ -406,8 +409,12 @@ func (c *ClientCore) openStream(ctx context.Context, op *OperationDescriptor, sp
 	}
 	p, err := c.prepare(ctx, op, withStreamFlag(op, spec, args), streamOpts, purposeCall, "", nil)
 	if err != nil {
+		if cut != nil {
+			return nil, cut
+		}
 		return nil, err
 	}
+	p.lost = cut
 	result, err := c.sendWith(ctx, p, streamOpts, true)
 	if err != nil {
 		return nil, err
@@ -454,7 +461,13 @@ func (c *ClientCore) mayReconnect(o *openStream) bool {
 // reconnect waits as the server asked (capped, shortened by up to 25 % at
 // random), then sends the request again with Last-Event-ID: the stream that
 // continues old.
-func (c *ClientCore) reconnect(ctx context.Context, op *OperationDescriptor, spec *StreamDescriptor, args any, opts CallOptions, old *openStream) (*openStream, *Error) {
+func (c *ClientCore) reconnect(ctx context.Context, op *OperationDescriptor, spec *StreamDescriptor, args any, opts CallOptions, old *openStream, why dropped) (*openStream, *Error) {
+	// The server accepted the mutation, so a reconnect that is never sent
+	// leaves its outcome unknown.
+	var cut *Error
+	if isMutation(op) {
+		cut = c.interrupted(op, old, why)
+	}
 	old.body.close()
 	ceiling := float64(defaultReconnectMs)
 	if old.lastRetry != nil {
@@ -473,7 +486,7 @@ func (c *ClientCore) reconnect(ctx context.Context, op *OperationDescriptor, spe
 	case <-ctx.Done():
 		timer.Stop()
 	}
-	fresh, err := c.openStream(ctx, op, spec, args, opts, old.lastID)
+	fresh, err := c.openStream(ctx, op, spec, args, opts, old.lastID, cut)
 	if err != nil {
 		return nil, err
 	}

@@ -334,7 +334,11 @@ public sealed partial class ClientCore
         return response;
     }
 
-    /// <summary>Sends a request whose stored OAuth2 token was rejected (401) once more with the refreshed token.</summary>
+    /// <summary>
+    /// Sends a request whose stored OAuth2 token was rejected (401) once more with the refreshed token.
+    /// A refresh that the caller or the call deadline stopped says nothing about an earlier attempt
+    /// whose outcome is unknown.
+    /// </summary>
     private async Task<Result<JsonNode?>.Ok> ResendRejectedAsync(Prepared p, Failure rejected, CallOptions opts, CancellationToken ct)
     {
         var scheme = p.OAuth!;
@@ -347,7 +351,7 @@ public sealed partial class ClientCore
         var (refreshed, token) = await UntilDeadlineAsync(RefreshAfterRejectionAsync(scheme, current["Bearer ".Length..], ct), opts).ConfigureAwait(false);
         if (!refreshed || token is null)
         {
-            throw rejected;
+            throw p.Lost is not null && (!refreshed || ct.IsCancellationRequested) ? new Failure(p.Lost) : rejected;
         }
         p.Headers.Set("Authorization", "Bearer " + token, true);
         p.Secrets.Insert(token);

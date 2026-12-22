@@ -433,9 +433,10 @@ module Tungsten
       # Returns the stored record as well as the access token, so explicit
       # refresh never performs a second unowned custom-store read.
       #
-      # No token was handed out yet, so an ordinary acquisition that only a
-      # refresh of the same login overtook reads the store again within its
-      # deadline; a logout or a new login refuses it.
+      # No token was handed out yet, so an acquisition that only a refresh of
+      # the same login overtook reads the store again within its deadline; a
+      # logout or a new login refuses it. An explicit refresh (`force` without
+      # a rejected token) is refused too.
       def token(scheme, force, rejected: nil)
         origin = login(scheme)
         deadline = nil
@@ -443,7 +444,7 @@ module Tungsten
         loop do
           stored, problem, deadline = acquire(scheme, force, rejected, deadline)
           reads += 1
-          return [stored, problem] if deadline.nil? || force || reads > MAX_REREADS || login(scheme) != origin
+          return [stored, problem] if deadline.nil? || (force && !rejected) || reads > MAX_REREADS || login(scheme) != origin
         end
       end
 
