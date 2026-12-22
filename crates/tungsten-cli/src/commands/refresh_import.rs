@@ -44,7 +44,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tungsten_build::{CompileOptions, Compiled, compile_project};
-use tungsten_core::Digest;
+use tungsten_core::{Digest, Severity};
 use tungsten_ir::{Operation, Resource};
 
 use super::diff::{DiffOptions, describe, describe_semver, target_diff};
@@ -878,7 +878,10 @@ fn complete(
         let lock_path = root.join(LOCK_FILE);
         let recipe = lock::keep_outputs(recipe, &lock_path, &manifest, &compiled, env).map_err(
             |diagnostics| {
-                let first = diagnostics.first().map_or("", |d| d.message.as_str());
+                let first = diagnostics
+                    .iter()
+                    .find(|d| d.severity == Severity::Error)
+                    .map_or("", |d| d.message.as_str());
                 io(
                     "cannot renew the outputs recorded in the generation lock",
                     &first,
@@ -959,8 +962,9 @@ impl Targets {
 
     /// The error names why a refresh must not touch `path`.
     fn check(&self, root: &Path, path: &str) -> Result<(), String> {
+        let shown = one_line(path);
         if let Some(reason) = paths::refused_component(path) {
-            return Err(format!("{} {reason}", one_line(path)));
+            return Err(format!("{shown} {reason}"));
         }
         let outside = leaves_project(path);
         let allowed = self.inputs.contains(path)
@@ -969,16 +973,16 @@ impl Targets {
             || (!outside && path.starts_with(".tungsten-inputs/"));
         if !allowed {
             return Err(if outside {
-                format!("{path} is outside the project and not a converted input of its manifest")
+                format!("{shown} is outside the project and not a converted input of its manifest")
             } else {
-                format!("{path} is not a file a refresh writes")
+                format!("{shown} is not a file a refresh writes")
             });
         }
         // An absolute path is used exactly as the manifest spells it.
         if Path::new(path).is_absolute() {
             return Ok(());
         }
-        paths::real_ancestors(root, Path::new(path)).map_err(|reason| format!("{path} {reason}"))
+        paths::real_ancestors(root, Path::new(path)).map_err(|reason| format!("{shown} {reason}"))
     }
 }
 

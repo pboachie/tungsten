@@ -212,7 +212,7 @@ pub(crate) fn export(args: &BundleExportArgs) -> Report {
         Err(message) => {
             return report.failed(
                 exit::FAILED,
-                CliError::new(ErrorKind::Io, message).with_help(
+                CliError::new(ErrorKind::Io, one_line(&message)).with_help(
                     "run `tungsten lock --check`; an input changed or is not a regular file. A consumer cache must be a project directory of regular files outside generated output",
                 ),
             );
@@ -242,7 +242,7 @@ pub(crate) fn export(args: &BundleExportArgs) -> Report {
         } else if let Err(message) = write_bundle(&base, output, &inventory) {
             return report.failed(
                 exit::INTERNAL,
-                CliError::new(ErrorKind::Io, message).with_help(
+                CliError::new(ErrorKind::Io, one_line(&message)).with_help(
                     "choose a new path in an existing, writable directory; export never overwrites",
                 ),
             );
@@ -440,10 +440,13 @@ fn portable(files: &[BundleFile]) -> Result<(), String> {
             return Err(format!("{:?} {reason}", file.path));
         }
     }
-    match paths::git_directory(files.iter().map(|f| f.path.as_str())) {
-        Some(dir) => Err(format!("directory {dir:?} is laid out as a Git repository")),
-        None => Ok(()),
+    if let Some(file) = files.iter().find(|f| paths::is_refresh_state(&f.path)) {
+        return Err(format!(
+            "{:?} is state of an interrupted refresh-import",
+            file.path
+        ));
     }
+    paths::no_git_directory(None, files.iter().map(|f| f.path.as_str()))
 }
 
 /// Two directories of `dirs` where the second lies within the first.
@@ -586,7 +589,11 @@ pub(crate) fn import(args: &BundleImportArgs) -> Report {
     let fail = |report: Report, message: String| {
         report.failed(
             exit::FAILED,
-            CliError::new(ErrorKind::Usage, format!("refusing bundle: {message}")).with_help(
+            CliError::new(
+                ErrorKind::Usage,
+                format!("refusing bundle: {}", one_line(&message)),
+            )
+            .with_help(
                 "obtain an intact bundle from `tungsten bundle export`; nothing was written",
             ),
         )
@@ -626,7 +633,7 @@ pub(crate) fn import(args: &BundleImportArgs) -> Report {
                     status: ImportStatus::Identical,
                 })
             }
-            Ok(Some(_)) | Err(_) => conflicts.push(file.path.clone()),
+            Ok(Some(_)) | Err(_) => conflicts.push(one_line(&file.path)),
         }
     }
     if !conflicts.is_empty() {
@@ -643,6 +650,24 @@ pub(crate) fn import(args: &BundleImportArgs) -> Report {
             .with_help("import into a new or empty directory, or move the conflicting files; import never overwrites"),
         );
         return report;
+    }
+    // The bundle alone was checked by `validate`; the destination may already
+    // hold the rest of a repository, for example from an earlier import.
+    if let Err(reason) =
+        paths::no_git_directory(Some(dest), inventory.files.iter().map(|f| f.path.as_str()))
+    {
+        return report.failed(
+            exit::REFUSED,
+            CliError::new(
+                ErrorKind::Refused,
+                format!(
+                    "refusing to import into {}: {}",
+                    dest.display(),
+                    one_line(&reason)
+                ),
+            )
+            .with_help("import into a new or empty directory; nothing was written"),
+        );
     }
     let mut written = false;
     if !args.preview {
@@ -661,7 +686,7 @@ pub(crate) fn import(args: &BundleImportArgs) -> Report {
             {
                 return report.failed(
                     exit::INTERNAL,
-                    CliError::new(ErrorKind::Io, message).with_help(
+                    CliError::new(ErrorKind::Io, one_line(&message)).with_help(
                         "files written before the failure remain; remove the destination and retry",
                     ),
                 );
@@ -936,7 +961,7 @@ fn export_human(inventory: &BundleInventory, bundle_dir: Option<&str>) -> String
         let _ = writeln!(
             text,
             "    {} ({} bytes){}",
-            file.path,
+            one_line(&file.path),
             file.bytes,
             if file.sensitive {
                 "  [named like credential material]"
@@ -973,7 +998,10 @@ fn export_human(inventory: &BundleInventory, bundle_dir: Option<&str>) -> String
         let _ = writeln!(
             text,
             "  consumer cache {}: {} files, {} bytes, exported on {}",
-            cache.dir, cache.files, cache.bytes, cache.exported_on
+            one_line(&cache.dir),
+            cache.files,
+            cache.bytes,
+            cache.exported_on
         );
         let _ = writeln!(text, "    provenance: {}", cache.provenance);
         let _ = writeln!(text, "    redistribution: {}", cache.redistribution);
@@ -1002,7 +1030,7 @@ fn import_human(
             ImportStatus::New => "new",
             ImportStatus::Identical => "identical, kept",
         };
-        let _ = writeln!(text, "    {} ({status})", file.path);
+        let _ = writeln!(text, "    {} ({status})", one_line(&file.path));
     }
     for file in &inventory.excluded {
         let _ = writeln!(

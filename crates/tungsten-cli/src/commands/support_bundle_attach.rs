@@ -162,6 +162,13 @@ const SECRET_KEYS: [&str; 17] = [
 ];
 /// Keys whose unquoted `key: value` may hold spaces and separators.
 const PHRASE_KEYS: [&str; 4] = ["password", "passwd", "passphrase", "secret"];
+/// Headers whose unquoted value is replaced whole.
+const HEADERS: [&str; 4] = [
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+];
 const SCHEMES: [&str; 3] = ["bearer ", "basic ", "token "];
 const REDACTED: &str = "[redacted]";
 
@@ -235,8 +242,8 @@ fn redact_urls(line: &str, count: &mut usize) -> String {
 
 /// Replaces the value of `key = value`, `key: value` and `"key": "value"`
 /// where the key names a credential, and the credential after an
-/// authorization scheme such as `Bearer`. An unquoted cookie or
-/// authorization header is replaced to its end, whatever its scheme.
+/// authorization scheme such as `Bearer`. An unquoted `Cookie:` or
+/// `Authorization:` header is replaced to its end, whatever its scheme.
 fn redact_assignments(line: &str, count: &mut usize) -> String {
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -268,23 +275,34 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             while i < bytes.len() && b" \t".contains(&bytes[i]) {
                 i += 1;
             }
-            let header = name.ends_with("cookie") || name.ends_with("authorization");
-            let phrase = colon && PHRASE_KEYS.contains(&key);
-            spans.push(if quote_at(bytes, i).is_some() || !(header || phrase) {
+            // `session_cookie=` or `X-Cookie:` holds the same kind of value as
+            // a header, but often within a structured line.
+            let like_header = name.ends_with("cookie") || name.ends_with("authorization");
+            let header = like_header
+                && (colon && HEADERS.contains(&whole_name(&lower, at, name_end))
+                    || lower[i..].starts_with("digest "));
+            let phrase = like_header || colon && PHRASE_KEYS.contains(&key);
+            spans.push(if quote_at(bytes, i).is_some() || !phrase {
                 value_span(bytes, i)
             } else {
                 // `-H "Cookie: a=1; b=2"`: the value ends with the string
                 // that holds the key.
                 let end = open_quote(&bytes[..at])
                     .filter(|_| !quoted_key)
-                    .and_then(|quote| closing_quote(bytes, i, quote))
+                    .and_then(|quote| {
+                        if header {
+                            header_quote(bytes, i, quote)
+                        } else {
+                            closing_quote(bytes, i, quote)
+                        }
+                    })
                     .unwrap_or(bytes.len());
                 (
                     i,
                     if header {
                         end
                     } else {
-                        phrase_end(bytes, i, end)
+                        phrase_end(bytes, i, end, like_header)
                     },
                 )
             });
@@ -317,20 +335,37 @@ fn value_span(bytes: &[u8], start: usize) -> (usize, usize) {
     }
 }
 
+/// The key that ends at `end`, with what precedes the match at `at`.
+fn whole_name(lower: &str, at: usize, end: usize) -> &str {
+    let start = lower[..at]
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || "_-".contains(c)))
+        .map_or(0, |n| {
+            n + lower[n..].chars().next().map_or(1, char::len_utf8)
+        });
+    &lower[start..end]
+}
+
 /// The end of an unquoted passphrase within `..end`: before `, ` or a
-/// following `word=`, so the rest of a structured log line survives.
-fn phrase_end(bytes: &[u8], start: usize, end: usize) -> usize {
+/// following `word=`, so the rest of a structured log line survives. In
+/// cookie `pairs`, a `word=` after `;` belongs to the value.
+fn phrase_end(bytes: &[u8], start: usize, end: usize, pairs: bool) -> usize {
     (start..end)
         .find(|&i| {
             let rest = &bytes[i + 1..end];
             match bytes[i] {
                 b',' => rest.first().is_none_or(u8::is_ascii_whitespace),
+                b' ' | b'\t' if pairs && bytes[start..i].last() == Some(&b';') => false,
                 b' ' | b'\t' => {
                     let word = rest
                         .iter()
                         .take_while(|b| b.is_ascii_alphanumeric() || b"_-.".contains(b))
                         .count();
-                    word > 0 && rest.get(word) == Some(&b'=')
+                    // `abc==` is a padded value, not a word and its value.
+                    word > 0
+                        && rest.get(word) == Some(&b'=')
+                        && rest
+                            .get(word + 1)
+                            .is_some_and(|b| *b != b'=' && !b.is_ascii_whitespace())
                 }
                 _ => false,
             }
@@ -379,6 +414,24 @@ fn closing_quote(bytes: &[u8], start: usize, quote: Quote) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// [`closing_quote`] for a header value, whose own quotes may be unescaped, as
+/// in `"Authorization: Digest username="bob", response="...""`. A quote that
+/// more text follows directly opens an inner string, which the next one ends.
+fn header_quote(bytes: &[u8], start: usize, quote: Quote) -> Option<usize> {
+    let mut i = start;
+    loop {
+        let end = closing_quote(bytes, i, quote)?;
+        let after = end + quote.escapes + 1;
+        if bytes
+            .get(after)
+            .is_none_or(|b| b.is_ascii_whitespace() || b",}])".contains(b))
+        {
+            return Some(end);
+        }
+        i = closing_quote(bytes, after, quote)? + quote.escapes + 1;
+    }
 }
 
 /// The string still open at the end of `bytes`. An apostrophe within a word
