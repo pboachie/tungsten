@@ -9,9 +9,115 @@ changes.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 Most of the features below were already in the 0.1.6 packages, whose notes
 described only their security fixes. 0.2.0 is the first release to document and
 support them. Items marked experimental may change before they are promoted.
+
+### Upgrade notes
+
+- **Regenerate** SDKs, CLIs and MCP servers, above all those built from API
+  descriptions you do not control: see the first Security entry.
+- **`mcp-python` output of 0.1.4 to 0.1.6 can install an unrelated PyPI
+  package.** See the second Security entry.
+- Idempotency keys that TypeScript derives from a multipart body with a named or
+  typed file (`content_hash`) differ from 0.1.x. Do not retry such a request
+  across the upgrade expecting the same key.
+- In TypeScript, Python and Rust the webhook replay key of an event without an
+  `id` changed. While old and new receivers share a replay store, one duplicate
+  of such an event can pass.
+- Ruby and Dart: the automatic idempotency keys and confirmation tokens of calls
+  that pass file data as a `{"$tungsten_binary": ...}` object, and the keys of
+  JSON bodies that hold a `Binary`, now equal those of the other runtimes.
+- Matching compiler and runtime versions are required: generated packages now
+  default to the 0.2.0 runtimes.
+
+### Security
+
+Generated code and the compiler:
+
+- Text of an API description can no longer become code in generated output.
+  Titles, descriptions, operation ids, paths, property names, security scheme
+  names, discriminators and `$ref` file names are escaped wherever they are
+  written, in every target. Control and bidirectional characters in string
+  literals are written as escapes.
+- The experimental Python MCP runtime is now named `tungsten-runtime-mcp`. The
+  `tungsten-mcp` name on PyPI belongs to an unrelated project whose versions
+  satisfied the requirement written by 0.1.4 to 0.1.6, so servers generated
+  without `runtime_path`, or installed with pip, could install it. `mcp-python`
+  now requires `runtime_path` or an explicit `runtime`, because this runtime is
+  not published yet.
+- `bundle import` and `bundle export` refuse version-control metadata, any part
+  of a Git repository layout beside a `HEAD` file (also one completed by several
+  imports), the state of an interrupted `refresh-import`, names reserved on
+  Windows and names ending in a dot or space. Such files could make a later
+  `git` command in the destination run code.
+- `refresh-import --resume` and `--rollback` check the whole journal first and
+  write only the files a refresh of the current manifest writes, never through a
+  symbolic link. A journal shipped with a checkout could overwrite other files,
+  also outside the project.
+- `refresh-import` asks for renewed review of an approved operation when a
+  component behind a local `$ref` changed. Only the reference itself was
+  compared.
+- `init --har-paths` no longer writes the captured URL paths to
+  `import-report.json`. A captured path can hold an identifier, an e-mail address
+  or a token, and 0.1.5 and 0.1.6 saved it in this file, which is meant to be
+  committed. The report now holds a digest. Refresh an older report with
+  `refresh-import --apply`, or delete `settings.har_paths` from it, and replace
+  any secret that was committed. The digest of a short or predictable path can be
+  guessed.
+- Human output of the compiler and of generated Rust CLIs shows control
+  characters from specifications, bundles and API responses as visible escapes
+  instead of sending them to the terminal.
+- Support-bundle attachments redact whole `Cookie` and `Authorization` headers
+  whatever their scheme, YAML values below their key, `--password` arguments,
+  quoted values with escaped quotes, and unquoted passwords that contain spaces.
+- Deeply nested YAML anchors, long `allOf` chains and large inherited
+  descriptions no longer use gigabytes of memory; past a limit the compiler
+  reports `TG0105`.
+- `tungsten mock`: the `/__tungsten/` control endpoints answer 403 when `Host` or
+  `Origin` is not local, so another web page cannot read recorded calls or
+  change the mock.
+- GitHub Action: nothing printed from the checked-out tree can run a workflow
+  command, and project names cannot write the step's outputs or summary.
+
+Runtimes:
+
+- Go: a supplied `ClientOptions.HTTPClient` is always copied and never follows
+  redirects. Before, any supplied client that did not disable redirects itself,
+  including a plain `&http.Client{Timeout: ...}`, sent credential headers such as
+  an API key to the host a redirect named, and could report a redirected
+  mutation as successful. C# documents that a supplied `HttpClient` must have
+  `AllowAutoRedirect = false`; the runtime cannot check it.
+- Python: a response with stacked content codings, or one that was not asked
+  for, is refused unread. About 1 KB could expand to over 1 GB in spite of
+  `max_response_bytes`. Requests ask for `gzip` and `deflate` only, never `br`
+  or `zstd`.
+- Python: the request line that `httpx` logs at INFO no longer shows
+  query-string API keys.
+- Previews of form and multipart bodies show every value of a repeated field and
+  redact sensitive fields inside nested values, in every runtime. A confirmation
+  could hide a value that was sent, or show a nested secret.
+- A client-credentials token response is limited to 1 MiB in every runtime.
+- TypeScript, Python and Rust: a webhook without an event id is claimed by its
+  timestamp and body. A delivery signed with two rotated secrets could be
+  replayed once.
+- TypeScript, Python and Rust: a suggested download name cannot select a Windows
+  drive or alternate data stream.
+- Rust CLIs write session, index and checkpoint files through an exclusively
+  created temporary file, so a planted file or link is never followed.
+- MCP server: cancelling a tool call or closing its session cancels the API
+  requests in flight and stops a `run_script` script.
+
+Already in the 0.1.6 packages:
+
+- Require 32-byte caller-supplied confirmation keys.
+- Patch locked MCP runtime HTTP and schema parser advisories, and review the
+  `block-buffer` advisory and the `ctrlc` dependency set.
+- Managed OAuth authorization attempts and fenced token lifecycles in the Rust,
+  browser, Go, Java, Kotlin, C#, F#, Ruby and Dart runtimes, with bounded
+  refresh endpoints and redacted diagnostics.
 
 ### Added
 
@@ -104,6 +210,14 @@ support them. Items marked experimental may change before they are promoted.
 - An Android JNI embedding recipe for Rust SDKs, a restricted agent
   customization example, and gallery recipes for file transfer, bulk sync,
   webhooks, mock scenarios and the release video.
+- The Java, Kotlin, C#, F#, Ruby, Dart and Go SDKs send the fixed-value part
+  headers of an OpenAPI `encoding` entry on every multipart part of the
+  property, as TypeScript, Python and Rust already did.
+- TypeScript, Python and Rust: the `operation.end` telemetry event has
+  `response_bytes`, the decoded body bytes read. In Rust this is a new public
+  field of `TelemetryEvent`; code that builds that struct must set it.
+- TypeScript: a failed macro result has `applied`, the ids of the mutating
+  operations that took effect before the failure.
 
 ### Changed
 
@@ -121,8 +235,109 @@ support them. Items marked experimental may change before they are promoted.
   targets.
 - Generation plans are reused across targets and output is staged with
   bounded manifests.
+- Go: `Client.Invoke` and its siblings refuse an explicit null for a member that
+  is not nullable, and a missing required member, with `VALIDATION_FAILED`.
+- Every target defaults to the runtime version released with the compiler. C#,
+  F#, Java, Kotlin, Dart, Ruby, MCP and WebMCP output defaulted to 0.1.4
+  runtimes, which lack capabilities the generated code uses.
+- `refresh-import --apply` refuses a converted input that lies under a symbolic
+  link inside the project; name it by its real path.
+- `lock --update` without `--outputs` warns when it drops recorded output
+  identities.
+- `upgrade rehearse --target` that leaves configured targets out reports a
+  `partial_selection` note, and applying it leaves `tungsten.lock.json` alone.
+- Ruby: matching a schema `pattern` is limited to one second and 65,536
+  characters; past that the value is accepted and reported as
+  `PATTERN_UNCHECKED`, as in Java.
+- Rust CLIs: `auth logout --all` also removes session files the index does not
+  name.
+- The container image is published whenever the attested GitHub Release exists,
+  not only when every registry upload succeeded.
 
 ### Fixed
+
+Calls that change something, in every runtime:
+
+- A mutation with a lost attempt is reported as `OUTCOME_UNKNOWN` when the call
+  then ends without an answer about it: the last retry was never sent, its
+  upload was abandoned, its wait would pass the deadline, or its event stream
+  could not reconnect, also when that happens during the token refresh after a
+  401. The call could say the server did not receive a request that it may have
+  processed. An HTTP answer to the last attempt, such as a 429, is still
+  reported as it is.
+- TypeScript, Python and Rust: when the shared retry budget refuses a retry of
+  such a mutation, the call also returns `OUTCOME_UNKNOWN`, not the later
+  `RATE_LIMITED`.
+- Rust: `EventStream::next()` and `Pages::next()` no longer send a mutation
+  without replay protection a second time when an earlier `next()` was dropped,
+  for example by a timeout, while its request was in flight. The next call
+  returns `OUTCOME_UNKNOWN`. Pages that follow a `Link` header can be read on
+  after a dropped `next()`.
+- MCP servers (TypeScript and Python) report a cancelled call that took effect,
+  or may have, to the client's `onDiagnostic`. It was dropped.
+
+Authentication:
+
+- HTTP 408, 425 and 429 from the token endpoint keep the stored tokens.
+- A call that races another caller's completing refresh, also after a 401, uses
+  the refreshed token instead of failing with `AUTH_FAILED`. A logout or a new
+  login still refuses it.
+- A 401 drops the cached client-credentials token it was sent with.
+- Rust CLIs: `auth logout` no longer reports success when the keychain refuses,
+  overlapping `auth` commands no longer overwrite each other's change, and a
+  stray callback no longer ends a sign-in.
+
+Transfers and streams:
+
+- TypeScript and Python: a compressed download is no longer refused by its
+  encoded `Content-Length`. Its content length and progress total are null.
+- Dart and C#: `FileIdempotencyStore` no longer fails with "file exists" when
+  another process releases the store at that moment.
+- TypeScript: `saveDownload` no longer saves a truncated file as complete after
+  a short write. Python and Rust remove the `.part` file of a cancelled download.
+- Dart: a slow reader holds an event stream back instead of queueing it without
+  a limit.
+- Rust: an event stream whose `next` was dropped while it reconnected continues.
+- Rust: calls no longer need tens of kilobytes of stack each, which could
+  overflow a 2 MiB thread in debug builds.
+
+Compiler and tools:
+
+- `bundle export` of a project locked with `lock --outputs` can be imported, and
+  `refresh-import --apply` and `upgrade apply` renew those identities.
+- An interrupted `refresh-import --apply` can be recovered when a converted input
+  lies outside the project directory.
+- `workspace --affected` selects a project when its generated output or lock
+  changed.
+- GitHub Action: the step fails when git cannot compute the affected files. It
+  passed with zero projects checked.
+- `tungsten mock` sends OpenAPI 3.2 plain-text event streams as text.
+- OpenAPI 3.2 `additionalOperations` under `webhooks` are reported with a
+  `TG0142` warning instead of being left out silently.
+- Go: a property whose name a struct tag cannot hold is reported as GO007
+  instead of silently using the Go field's name, and `Client.Invoke`,
+  `PreviewOperation`, `Paginate` and `StreamEvents` still send it.
+- F#: an SDK compiles when an operation returns or takes a type that is also a
+  variant of a union, has the name of an enum value, or has no members.
+- TypeScript: an SDK with an optional OpenAPI 3.2 discriminator that has a
+  `defaultMapping` type-checks.
+- TypeScript, MCP and WebMCP: a property, security scheme or webhook named
+  `__proto__` is no longer lost in generated code.
+- Rust and Python: control characters and quotes in a description no longer
+  produce code that does not compile.
+- TypeScript: `content_hash` covers each file's content, name and type. Different
+  files could share one key.
+- TypeScript: timeouts above 2^31-1 ms no longer fire at once.
+- Java and Kotlin: `$` in a schema `pattern` no longer matches before a final
+  line terminator.
+- Python: a response refused for its content coding names that coding. The
+  message said it was larger than the size limit.
+- Python MCP server over HTTP closes the API client of each request without a
+  session.
+- A release no longer finishes green while its Go runtime module tag is missing.
+  Go SDKs generated by 0.1.6 could not build for that reason.
+
+Other:
 
 - Decode discriminator `defaultMapping` in the Java, Kotlin, Ruby, C#, F#,
   Dart and Go SDKs.
@@ -136,15 +351,6 @@ support them. Items marked experimental may change before they are promoted.
   on a shared OAuth token refresh at their deadline or cancellation.
 - Bound no-argument stream `collect()` in TypeScript and Python, and keep the
   Python runtime clean under pyright strict mode.
-
-### Security
-
-- Require 32-byte caller-supplied confirmation keys.
-- Patch locked MCP runtime HTTP and schema parser advisories, and review the
-  `block-buffer` advisory and the `ctrlc` dependency set.
-- Managed OAuth authorization attempts and fenced token lifecycles in the Rust,
-  browser, Go, Java, Kotlin, C#, F#, Ruby and Dart runtimes, with bounded
-  refresh endpoints and redacted diagnostics.
 
 ## [0.1.6] - 2026-10-28
 
@@ -992,7 +1198,8 @@ runtime (`@elysra/tungsten-mcp`) and the installers ship together at 0.1.0.
 - The compiler warns when a `gates` entry in `agent.yml` matches no
   operation.
 
-[Unreleased]: https://github.com/pboachie/tungsten/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/pboachie/tungsten/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/pboachie/tungsten/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/pboachie/tungsten/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/pboachie/tungsten/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/pboachie/tungsten/compare/v0.1.3...v0.1.4
