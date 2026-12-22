@@ -27,7 +27,7 @@ pub(crate) fn library(g: &Gen<'_, '_>) -> Library {
         if t.is_empty() {
             g.plan.ir.api.name.wire.clone()
         } else {
-            crate::dart::one_line(t)
+            tungsten_emit::one_line(t)
         }
     };
     let mut w = Code::new();

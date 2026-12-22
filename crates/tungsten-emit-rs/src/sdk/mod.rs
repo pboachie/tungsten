@@ -42,7 +42,7 @@ pub(crate) mod ops;
 mod package;
 mod plan;
 mod resources;
-mod rs;
+pub(crate) mod rs;
 mod types;
 mod webhooks;
 

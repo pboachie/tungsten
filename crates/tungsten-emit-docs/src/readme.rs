@@ -6,8 +6,8 @@
 
 use std::fmt::Write as _;
 
-use tungsten_emit::header_text;
 use tungsten_emit::schema::{collapse_whitespace, prune_sentences};
+use tungsten_emit::{header_text, xml_comment};
 use tungsten_ir::{AuthScheme, Doc, Ir};
 
 use crate::model::{
@@ -70,7 +70,7 @@ pub(crate) fn readme(model: &Model<'_>) -> String {
     let ir = model.ir;
     let mut out = format!(
         "<!-- {} -->\n\n",
-        header_text(ir).replace("--", "- -").replace('\n', " ")
+        xml_comment(&header_text(ir)).replace('\n', " ")
     );
     let _ = writeln!(
         out,

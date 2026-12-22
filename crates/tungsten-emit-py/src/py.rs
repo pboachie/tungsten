@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use tungsten_emit::Writer;
+use tungsten_emit::{Writer, comment_text};
 use tungsten_ir::Doc;
 
 /// Line length the generated packages declare for ruff; import lines
@@ -114,12 +114,17 @@ where
 /// own line. Backslashes are escaped and quotes that would end the string
 /// early are broken up. Empty text writes nothing.
 pub(crate) fn docstring(w: &mut Writer, text: &str) {
+    let text = comment_text(text);
     let text = text.trim();
     if text.is_empty() {
         return;
     }
     let mut safe = text.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
-    if safe.ends_with('"') {
+    // A last quote would join the closing ones, unless an odd number of
+    // backslashes before it (the triple quotes above) escapes it already.
+    if let Some(rest) = safe.strip_suffix('"')
+        && (rest.len() - rest.trim_end_matches('\\').len()).is_multiple_of(2)
+    {
         safe.pop();
         safe.push_str("\\\"");
     }

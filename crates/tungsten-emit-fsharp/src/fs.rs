@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! F# source helpers: literals, XML documentation comments, identifiers.
 
-use tungsten_emit::Writer;
+use tungsten_emit::{Writer, comment_text, is_bidi_control};
 use tungsten_ir::naming::{self, Role, Target};
 
 /// An F# string literal.
@@ -15,12 +15,7 @@ pub fn lit(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20
-                || c == '\u{7f}'
-                || c == '\u{2028}'
-                || c == '\u{2029}'
-                || c == '\u{85}' =>
-            {
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' || is_bidi_control(c) => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
@@ -42,22 +37,16 @@ pub fn string_array(items: &[String]) -> String {
     }
 }
 
-/// Whether a source line ends at this character; a doc comment must not
-/// continue past it.
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
-}
-
 /// Text made safe for an XML documentation comment on one line: every line
 /// terminator becomes a space.
 pub fn xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for c in comment_text(text).chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            c if is_line_terminator(c) => out.push(' '),
+            '\n' => out.push(' '),
             c => out.push(c),
         }
     }
@@ -66,12 +55,12 @@ pub fn xml(text: &str) -> String {
 
 /// A `///` documentation comment; empty text writes nothing.
 pub fn doc(w: &mut Writer, text: &str) {
+    let text = comment_text(text);
     let text = text.trim();
     if text.is_empty() {
         return;
     }
-    let text = text.replace("\r\n", "\n");
-    for l in text.split(is_line_terminator) {
+    for l in text.lines() {
         let l = l.trim_end();
         if l.is_empty() {
             w.line("///");

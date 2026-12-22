@@ -2,8 +2,8 @@
 //! The project file, the README, the client, `Dispatch.cs` (the runtime's
 //! `IDispatch`) and `Macros.cs`.
 
-use tungsten_emit::header_text;
 use tungsten_emit::sdk::{ClientPlan, InputSource, MemberKind};
+use tungsten_emit::{header_text, xml_comment};
 use tungsten_ir::AuthScheme;
 
 use crate::Ctx;
@@ -63,7 +63,7 @@ impl Ctx<'_> {
 
     /// `<PackageId>.csproj`.
     pub fn csproj(&self) -> String {
-        let header = header_text(self.ir).replace("--", "- -");
+        let header = xml_comment(&header_text(self.ir));
         let reference = match &self.opts.runtime_path {
             Some(path) => format!(
                 "    <ProjectReference Include=\"{}/Tungsten.Runtime.csproj\" />",

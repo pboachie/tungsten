@@ -50,7 +50,7 @@ pub(crate) fn library(g: &Gen<'_, '_>) -> Library {
         let mut doc = if summary.is_empty() {
             "Runs the macro.".to_string()
         } else {
-            crate::dart::one_line(summary)
+            tungsten_emit::one_line(summary)
         };
         doc.push_str(&format!(
             "\n\nMacro `{}` ({}, {} step{}).",

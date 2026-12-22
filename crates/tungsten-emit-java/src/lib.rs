@@ -39,7 +39,7 @@ use tungsten_emit::sdk::{
     self, DocumentOptions, NameMap, Namer, NamerOptions, Scope, SdkPlan, SuccessPlan, TypeKind,
     UnionPlan,
 };
-use tungsten_emit::{Emitter, FileSet, TargetConfig, header_text};
+use tungsten_emit::{Emitter, FileSet, TargetConfig, header_text, xml_comment};
 use tungsten_ir::naming::Target;
 use tungsten_ir::{AuthScheme, Ir};
 
@@ -291,7 +291,7 @@ pub(crate) struct Ctx<'a> {
 /// The first line of the generated header, for files whose comments are not
 /// `//` (the pom).
 pub(crate) fn header_line(ir: &Ir) -> String {
-    header_text(ir).replace("--", "- -").replace('\n', " ")
+    xml_comment(&header_text(ir)).replace('\n', " ")
 }
 
 /// The names of a plan for Java: the Namer's, with every argument and macro

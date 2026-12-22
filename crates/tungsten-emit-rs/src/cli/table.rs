@@ -9,35 +9,7 @@ use tungsten_ir::Safety;
 
 use crate::cli::kinds::Kind;
 use crate::cli::model::{Flag, MacroCommand, Model, OpCommand, Remedy};
-
-/// A Rust string literal.
-pub(crate) fn rs_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// A raw string literal holding `s` exactly.
-fn raw_str(s: &str) -> String {
-    let mut hashes = 1;
-    while s.contains(&format!("\"{}", "#".repeat(hashes))) {
-        hashes += 1;
-    }
-    let h = "#".repeat(hashes);
-    format!("r{h}\"{s}\"{h}")
-}
+use crate::sdk::rs::{raw_string, string_lit};
 
 fn safety(s: Safety) -> &'static str {
     match s {
@@ -57,7 +29,7 @@ fn kind(k: &Kind) -> String {
         Kind::Json => "FlagKind::Json".into(),
         Kind::File => "FlagKind::File".into(),
         Kind::Enum(values) => {
-            let list: Vec<String> = values.iter().map(|v| rs_str(v)).collect();
+            let list: Vec<String> = values.iter().map(|v| string_lit(v)).collect();
             format!("FlagKind::Enum(strings(&[{}]))", list.join(", "))
         }
         Kind::Array(inner) => format!("FlagKind::Array(Box::new({}))", kind(inner)),
@@ -94,11 +66,11 @@ fn flag_call(f: &Flag, indent: usize) -> String {
         indent,
         if f.sensitive { "secret" } else { "flag" },
         &[
-            rs_str(&f.flag),
-            rs_str(&f.arg),
+            string_lit(&f.flag),
+            string_lit(&f.arg),
             kind(&f.kind),
             f.required.to_string(),
-            rs_str(&f.help),
+            string_lit(&f.help),
         ],
     )
 }
@@ -118,7 +90,7 @@ fn flags(list: &[Flag], indent: usize) -> String {
 }
 
 fn path(p: &[String]) -> String {
-    let list: Vec<String> = p.iter().map(|s| rs_str(s)).collect();
+    let list: Vec<String> = p.iter().map(|s| string_lit(s)).collect();
     format!("path(&[{}])", list.join(", "))
 }
 
@@ -129,13 +101,13 @@ fn field(name: &str, value: &str) -> String {
 
 fn op(o: &OpCommand) -> String {
     let mut s = String::from("            CliOp {\n");
-    s.push_str(&field("id", &format!("{}.into()", rs_str(&o.id))));
+    s.push_str(&field("id", &format!("{}.into()", string_lit(&o.id))));
     s.push_str(&field("path", &path(&o.path)));
-    s.push_str(&field("about", &format!("{}.into()", rs_str(&o.about))));
+    s.push_str(&field("about", &format!("{}.into()", string_lit(&o.about))));
     s.push_str(&field("safety", safety(o.safety)));
     s.push_str(&flags(&o.flags, 16));
     let body = match &o.body_arg {
-        Some(b) => format!("Some({}.into())", rs_str(b)),
+        Some(b) => format!("Some({}.into())", string_lit(b)),
         None => "None".to_string(),
     };
     s.push_str(&field("body_arg", &body));
@@ -143,7 +115,7 @@ fn op(o: &OpCommand) -> String {
     s.push_str(&field("schema", &schema(&o.schema)));
     s.push_str(&remedy_list("remediation", &o.remediation, 16));
     let note = match &o.remediation_note {
-        Some(n) => format!("Some({}.into())", rs_str(n)),
+        Some(n) => format!("Some({}.into())", string_lit(n)),
         None => "None".to_string(),
     };
     s.push_str(&field("remediation_note", &note));
@@ -153,7 +125,7 @@ fn op(o: &OpCommand) -> String {
 
 fn opt_str(v: Option<&str>) -> String {
     match v {
-        Some(t) => format!("Some({}.into())", rs_str(t)),
+        Some(t) => format!("Some({}.into())", string_lit(t)),
         None => "None".to_string(),
     }
 }
@@ -170,7 +142,7 @@ fn remedy_list(name: &str, list: &[Remedy], indent: usize) -> String {
             indent + 4,
             "remedy",
             &[
-                rs_str(&r.code),
+                string_lit(&r.code),
                 opt_str(r.category.as_deref()),
                 opt_str(r.text.as_deref()),
                 opt_str(r.retryable),
@@ -185,9 +157,9 @@ fn remedy_list(name: &str, list: &[Remedy], indent: usize) -> String {
 
 fn mac(m: &MacroCommand) -> String {
     let mut s = String::from("            CliMacro {\n");
-    s.push_str(&field("name", &format!("{}.into()", rs_str(&m.name))));
+    s.push_str(&field("name", &format!("{}.into()", string_lit(&m.name))));
     s.push_str(&field("path", &path(&m.path)));
-    s.push_str(&field("about", &format!("{}.into()", rs_str(&m.about))));
+    s.push_str(&field("about", &format!("{}.into()", string_lit(&m.about))));
     s.push_str(&field("safety", safety(m.safety)));
     s.push_str(&flags(&m.flags, 16));
     s.push_str(&field("schema", &schema(&m.schema)));
@@ -196,7 +168,7 @@ fn mac(m: &MacroCommand) -> String {
 }
 
 fn schema(v: &serde_json::Value) -> String {
-    format!("schema({})", raw_str(&v.to_string()))
+    format!("schema({})", raw_string(&v.to_string()))
 }
 
 /// What the table's source needs besides the spec itself.
@@ -282,19 +254,22 @@ pub(crate) fn source(model: &Model, meta: &Meta<'_>) -> String {
         );
     }
     s.push_str("\npub(crate) fn spec() -> CliSpec {\n    CliSpec {\n");
-    s.push_str(&format!("        bin: {}.into(),\n", rs_str(meta.bin)));
-    s.push_str(&format!("        about: {}.into(),\n", rs_str(meta.about)));
+    s.push_str(&format!("        bin: {}.into(),\n", string_lit(meta.bin)));
+    s.push_str(&format!(
+        "        about: {}.into(),\n",
+        string_lit(meta.about)
+    ));
     s.push_str(&format!(
         "        version: {}.into(),\n",
-        rs_str(meta.version)
+        string_lit(meta.version)
     ));
     s.push_str(&format!(
         "        env_prefix: {}.into(),\n",
-        rs_str(meta.env_prefix)
+        string_lit(meta.env_prefix)
     ));
     s.push_str(&format!(
         "        config_dir: {}.into(),\n",
-        rs_str(meta.config_dir)
+        string_lit(meta.config_dir)
     ));
     if meta.credential_env.is_empty() {
         s.push_str("        credential_env: vec![],\n");
@@ -303,8 +278,8 @@ pub(crate) fn source(model: &Model, meta: &Meta<'_>) -> String {
         for (scheme, variable) in meta.credential_env {
             s.push_str(&format!(
                 "            ({}.into(), {}.into()),\n",
-                rs_str(scheme),
-                rs_str(variable)
+                string_lit(scheme),
+                string_lit(variable)
             ));
         }
         s.push_str("        ],\n");

@@ -386,13 +386,10 @@ impl Ctx<'_> {
             },
         );
         w.blank();
-        w.line(
-            format!(
-                "/** Calls {} with the default call options. */",
-                self.op_label(o)
-            )
-            .replace("*/ with", "with"),
-        );
+        w.line(format!(
+            "/** Calls {} with the default call options. */",
+            java::doc_text(&self.op_label(o))
+        ));
         w.block(
             format!(
                 "public Result<{}> {}({} request) {{",

@@ -36,6 +36,7 @@ use tungsten_ir::{GeneratorStamp, Ir};
 
 use crate::fileset::valid_path;
 use crate::surface::{ApiSurface, SURFACE_PATH};
+use crate::writer::{is_bidi_control, is_line_terminator};
 use crate::{CommentStyle, FileSet};
 
 /// Where the output manifest lives, relative to the output directory.
@@ -61,12 +62,36 @@ pub fn header_text(ir: &Ir) -> String {
             .generator
             .inputs
             .iter()
-            .map(|(name, digest)| format!("{name} {}", digest.short()))
+            .map(|(name, digest)| format!("{} {}", input_name(name), digest.short()))
             .collect();
         text.push_str("\nInputs: ");
         text.push_str(&inputs.join(", "));
     }
     text
+}
+
+/// An input's file name as written in the header. A name may hold any
+/// character, so those that could end the comment line, hide or reorder text
+/// are written as `\u{...}`, and so is the separator of a source encoding
+/// declaration (`coding: x`), which Python and Ruby would obey in the first
+/// two lines of a file.
+fn input_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let declares_encoding =
+            matches!(c, ':' | '=') && out.trim_end().to_ascii_lowercase().ends_with("coding");
+        if c.is_control()
+            || is_line_terminator(c)
+            || is_bidi_control(c)
+            || c == '\u{feff}'
+            || declares_encoding
+        {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The "do not edit" header for a generated file, as comment lines in

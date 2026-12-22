@@ -16,6 +16,63 @@ pub enum CommentStyle {
     PyDocstring,
 }
 
+/// Untrusted text made safe for a comment in any target language: every
+/// character a language ends a line at (LF, CR, VT, FF, U+0085, U+2028,
+/// U+2029) becomes `\n`, and the other control characters, bidirectional
+/// controls and byte order marks, which compilers reject or which make
+/// source display misleadingly, are dropped (tabs stay). Closing delimiters
+/// are the caller's to escape.
+pub fn comment_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            c if is_line_terminator(c) => out.push('\n'),
+            '\t' => out.push(c),
+            c if c.is_control() || is_bidi_control(c) || c == '\u{feff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Untrusted text for the middle of one comment line or a one-line manifest
+/// value: [`comment_text`] with every run of whitespace as one space.
+pub fn one_line(text: &str) -> String {
+    comment_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Text made safe inside `<!-- ... -->`: no two hyphens in a row, so it can
+/// neither close the comment nor make it ill-formed. The caller keeps a
+/// space or a line break before `-->`.
+pub fn xml_comment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '-' && out.ends_with('-') {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether some target language ends a source line at this character.
+pub(crate) fn is_line_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// The explicit bidirectional embeddings, overrides and isolates.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Builds source text line by line with tracked indentation. Lines never
 /// carry trailing whitespace; output always ends with exactly one newline.
 #[derive(Debug, Clone)]
@@ -87,9 +144,10 @@ impl Writer {
     }
 
     /// Write a doc comment in `style`. Text is escaped so it cannot close the
-    /// comment early (`*/` in JsDoc, `"""` in docstrings). Empty text writes
-    /// nothing.
+    /// comment early ([`comment_text`], and `*/` in JsDoc, `"""` in
+    /// docstrings). Empty text writes nothing.
     pub fn doc(&mut self, style: CommentStyle, text: &str) -> &mut Self {
+        let text = comment_text(text);
         let text = text.trim();
         if text.is_empty() {
             return self;
