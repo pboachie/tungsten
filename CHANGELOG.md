@@ -71,7 +71,8 @@ Generated code and the compiler:
   characters from specifications, bundles and API responses as visible escapes
   instead of sending them to the terminal.
 - Support-bundle attachments redact whole `Cookie` and `Authorization` headers
-  whatever their scheme, YAML values below their key, `--password` arguments,
+  whatever their scheme, YAML values below their key, `--password` arguments
+  (also in a JSON argument list or after several spaces),
   quoted values with escaped quotes, and unquoted passwords that contain spaces.
 - Deeply nested YAML anchors, long `allOf` chains and large inherited
   descriptions no longer use gigabytes of memory; past a limit the compiler
@@ -323,6 +324,13 @@ Compiler and tools:
   `defaultMapping` type-checks.
 - TypeScript, MCP and WebMCP: a property, security scheme or webhook named
   `__proto__` is no longer lost in generated code.
+- Rust: an SDK compiles when a top-level resource is named like a keyword
+  (`/type`, `/match`, `/mod`), or a child resource or an operation is named
+  `client` or `new`.
+- Ruby: an SDK loads when a property name is a single digit or holds no ASCII
+  letter or digit.
+- C#: an SDK compiles when an operation is named `getType`, `toString` or
+  `equals`. Dart: also when a top-level resource is named `descriptors`.
 - Rust and Python: control characters and quotes in a description no longer
   produce code that does not compile.
 - TypeScript: `content_hash` covers each file's content, name and type. Different

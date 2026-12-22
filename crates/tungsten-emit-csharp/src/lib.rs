@@ -220,7 +220,9 @@ pub fn namer_options() -> NamerOptions {
     let mut client = members;
     client.extend(["Dispatch", "Macros", "OAuth"].map(String::from));
     reserved.insert(Scope::Client, client);
-    reserved.insert(Scope::Operations, vec!["Document".into()]);
+    let mut operations: Vec<String> = OBJECT_MEMBERS.iter().map(|s| s.to_string()).collect();
+    operations.push("Document".into());
+    reserved.insert(Scope::Operations, operations);
     reserved.insert(
         Scope::Macros,
         OBJECT_MEMBERS.iter().map(|s| s.to_string()).collect(),

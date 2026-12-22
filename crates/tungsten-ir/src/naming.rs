@@ -249,7 +249,8 @@ pub fn case_for(target: Target, role: Role) -> Case {
 /// 1. Case the words with [`case_for`]. No words gives `_`.
 /// 2. Leading digit: prefix `_` (`2fa` → `_2fa`); Dart uses `$`, and a
 ///    Ruby constant (type, enum variant, module) that does not start with
-///    an uppercase letter gets `N`.
+///    an uppercase letter gets `N`, and another Ruby name of one digit
+///    gets `n`, because `_1` is a numbered block parameter.
 /// 3. Builtin shadowing, role `Type` only: when the name equals a builtin
 ///    the generated code relies on ([`builtin_types`]), the word `model` is
 ///    appended and the name is cased again (`Error` → `ErrorModel`).
@@ -289,6 +290,10 @@ fn with_prefix(name: String, target: Target, role: Role) -> String {
     match target {
         Target::Ruby if constant && !name.starts_with(|c: char| c.is_ascii_uppercase()) => {
             format!("N{name}")
+        }
+        // `_1` to `_9` are numbered block parameters in Ruby.
+        Target::Ruby if name.len() == 1 && ("1"..="9").contains(&name.as_str()) => {
+            format!("n{name}")
         }
         Target::Dart if name == "_" => "$".to_string(),
         Target::Dart if name.starts_with(|c: char| c.is_ascii_digit()) => format!("${name}"),

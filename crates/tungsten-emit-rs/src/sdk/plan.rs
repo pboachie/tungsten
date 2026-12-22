@@ -249,6 +249,9 @@ const CLIENT_RESERVED: &[&str] = &[
     "run_macro",
 ];
 
+/// Functions every resource and namespace struct has.
+const RESOURCE_RESERVED: &[&str] = &["client", "new"];
+
 impl<'a> Plan<'a> {
     pub(crate) fn new(ir: &'a Ir) -> Self {
         let multi = ir.namespaces.len() > 1;
@@ -362,7 +365,8 @@ impl<'a> Plan<'a> {
         }
 
         // Module names under `resources`, flat and unique.
-        let modules = unique_words(
+        let modules = unique(
+            &[],
             &pending.iter().map(|p| p.words.clone()).collect::<Vec<_>>(),
             Role::Module,
         );
@@ -433,7 +437,7 @@ impl<'a> Plan<'a> {
                     kinds.push(MemberKind::Upload(o));
                 }
             }
-            let names = unique(&[], &words, Role::Method);
+            let names = unique(RESOURCE_RESERVED, &words, Role::Method);
             let members = names
                 .into_iter()
                 .zip(kinds)
@@ -449,7 +453,7 @@ impl<'a> Plan<'a> {
             self.resources.push(ResInfo {
                 res: p.res,
                 strukt: res_structs[i].clone(),
-                module: naming::to_case(&modules[i], Case::Snake),
+                module: modules[i].clone(),
                 members,
             });
         }
@@ -493,7 +497,7 @@ impl<'a> Plan<'a> {
                     ns,
                     member: names[k].clone(),
                     strukt: structs[1 + k].clone(),
-                    members: top_members(&top[k], &[]),
+                    members: top_members(&top[k], RESOURCE_RESERVED),
                 });
             }
         } else {

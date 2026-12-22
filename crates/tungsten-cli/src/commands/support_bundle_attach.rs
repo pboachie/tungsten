@@ -172,6 +172,8 @@ const HEADERS: [&str; 6] = [
     "proxy-authorization",
 ];
 const SCHEMES: [&str; 3] = ["bearer ", "basic ", "token "];
+/// Credential names that count only as command-line flags (`--bearer x`).
+const FLAG_KEYS: [&str; 2] = ["bearer", "basic"];
 const REDACTED: &str = "[redacted]";
 
 /// Redacts `text` line by line and returns it with the replacement count.
@@ -246,7 +248,12 @@ fn opens_block(lower: &str) -> Option<Block> {
     if !SECRET_KEYS.iter().any(|secret| name.contains(secret)) {
         return None;
     }
-    let value = value.split(" #").next().unwrap_or_default().trim();
+    let value = value.split(" #").next().unwrap_or_default();
+    // A tag or an anchor (`!!str`, `&name`) precedes the value.
+    let value = value
+        .split_whitespace()
+        .find(|word| !word.starts_with(['!', '&']))
+        .unwrap_or_default();
     let literal = value.starts_with(['|', '>'])
         && value[1..]
             .chars()
@@ -261,6 +268,12 @@ fn opens_block(lower: &str) -> Option<Block> {
 /// that redacting assignments covers it.
 fn is_entry(line: &str) -> bool {
     let line = line.trim();
+    // A quoted value may hold `: `; a quoted key is followed by a colon.
+    if let Some(quote) = quote_at(line.as_bytes(), 0) {
+        let start = quote.escapes + 1;
+        let end = closing_quote(line.as_bytes(), start, quote).unwrap_or(line.len());
+        return line[end..].contains(':');
+    }
     line.ends_with(':') || line.contains(": ") || line.starts_with('#')
 }
 
@@ -297,7 +310,7 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans: Vec<(usize, usize)> = vec![];
-    for key in SECRET_KEYS {
+    for key in SECRET_KEYS.into_iter().chain(FLAG_KEYS) {
         for (at, _) in lower.match_indices(key) {
             let mut i = at + key.len();
             // Allow longer key names such as `client_secret_value` or
@@ -314,12 +327,17 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             }
             let whole = whole_name(&lower, at, name_end);
             // `--password value` on a command line.
-            if whole.starts_with("--")
-                && i > name_end
-                && !b":=-".contains(&bytes[i.min(bytes.len() - 1)])
-            {
-                spans.push(value_span(bytes, name_end + 1));
+            let flag = whole.starts_with('-');
+            if FLAG_KEYS.contains(&key) && !flag {
                 continue;
+            }
+            if let Some(start) = next_word(bytes, name_end).filter(|_| flag) {
+                let rest = &bytes[start..];
+                // Another flag follows a flag without a value.
+                if !rest.starts_with(b"--") && !b":=".contains(&rest[0]) {
+                    spans.push(value_span(bytes, start));
+                    continue;
+                }
             }
             // `["Cookie", "a=1"]`: a header as a pair of strings.
             let pair = i < bytes.len()
@@ -375,14 +393,26 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
     for scheme in SCHEMES {
         for (at, _) in lower.match_indices(scheme) {
             // `--token` is a flag, handled above.
-            if lower[..at].ends_with("--") {
+            if whole_name(&lower, at, at + scheme.len() - 1).starts_with('-') {
                 continue;
             }
-            let start = at + scheme.len();
-            spans.push(value_span(bytes, start));
+            if let Some(start) = next_word(bytes, at + scheme.len() - 1) {
+                spans.push(value_span(bytes, start));
+            }
         }
     }
     replace_spans(line, spans, REDACTED, count)
+}
+
+/// Where the word after the blanks at `end` starts, past the closing quote of
+/// a quoted name.
+fn next_word(bytes: &[u8], end: usize) -> Option<usize> {
+    let blank = end + usize::from(matches!(bytes.get(end), Some(b'"' | b'\'')));
+    let blanks = bytes[blank.min(bytes.len())..]
+        .iter()
+        .take_while(|b| b" \t".contains(b))
+        .count();
+    (blanks > 0 && blank + blanks < bytes.len()).then_some(blank + blanks)
 }
 
 /// A quoted value without its quotes, or an unquoted one up to a separator.
