@@ -271,16 +271,38 @@ def form_text(pairs: Sequence[tuple[str, str]]) -> str:
     return "&".join(f"{form_enc(k)}={form_enc(v)}" for k, v in pairs)
 
 
-def form_display(pairs: Sequence[tuple[str, str]]) -> dict[str, object]:
-    """The form a preview shows: a field sent once as its text, a repeated one
-    as the list of its texts in the order they are sent."""
+def _structured(value: object) -> object:
+    """The JSON-like value whose text a form field carries: a mapping or list
+    as its parsed JSON, so that redaction can reach inside it."""
+    text = scalar(value)
+    if text == "" or value is None or isinstance(value, str | int | float | dt.date):
+        return text
+    return parse_json(text)
+
+
+def form_values(value: Mapping[str, object]) -> dict[str, object]:
+    """A form body before it is written: each field as the list of its values."""
     out: dict[str, object] = {}
-    for k, v in pairs:
-        seen = out.get(k)
-        if isinstance(seen, list):
-            cast(list[object], seen).append(v)
+    for k, v in _entries(value):
+        items = [_structured(item) for item in v if _present(item)] if is_array(v) else [_structured(v)]
+        if len(items) > 0:
+            out[k] = items
+    return out
+
+
+def form_display(values: object) -> object:
+    """The rendering of ``form_values`` (redacted or not) a preview shows: a
+    field sent once as its text, a repeated one as the list of its texts in
+    the order they are sent."""
+    if not is_record(values):
+        return values
+    out: dict[str, object] = {}
+    for k, v in values.items():
+        if is_array(v):
+            texts = [scalar(item) for item in v]
+            out[k] = texts[0] if len(texts) == 1 else texts
         else:
-            out[k] = v if k not in out else [seen, v]
+            out[k] = v
     return out
 
 
@@ -340,8 +362,10 @@ def encode_body(
     if encoding == "form":
         pairs = form_pairs(value, parameter)
         text = form_text(pairs)
-        raw = form_display(pairs)
-        return EncodedBody(text.encode("ascii"), media_type, redact_display(raw), raw, text)
+        # Redacted before a value becomes text, which would hide its fields.
+        values = form_values(cast(Mapping[str, object], value))
+        shown_form = form_display(redact_display(values))
+        return EncodedBody(text.encode("ascii"), media_type, shown_form, form_display(values), text)
     if encoding == "multipart":
         if not is_record(value):
             raise SerializationError(parameter, "a mapping of multipart fields", value)
@@ -392,10 +416,10 @@ def encode_body(
                             parameter, "JSON-serializable multipart fields", item
                         ) from error
                     add(k, None, utf8(text), declared)
-                    shown.append(scalar(item))
+                    shown.append(_structured(item))
                 else:
                     add(k, None, utf8(scalar(item)), None)
-                    shown.append(scalar(item))
+                    shown.append(_structured(item))
             display[k] = shown if is_array(v) else shown[0] if len(shown) > 0 else None
         request = httpx.Request("POST", "http://multipart.invalid/", files=files)
         content = request.read()

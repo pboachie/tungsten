@@ -204,6 +204,15 @@ class StoreReserve:
     key: str
 
 
+@dataclass(frozen=True, slots=True)
+class Track:
+    """Give the driver ``report``, the first effect of a public call: the
+    envelope of what the call changed, or may have, so far, or None. It is what
+    the caller of a cancelled call is told."""
+
+    report: Callable[[], object]
+
+
 class PollExpired(Exception):
     """The absolute polling deadline elapsed."""
 
@@ -242,6 +251,7 @@ Effect = (
     | Emit
     | ReadChunk
     | CloseStream
+    | Track
 )
 
 

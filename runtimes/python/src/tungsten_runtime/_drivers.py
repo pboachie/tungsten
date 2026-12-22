@@ -64,9 +64,12 @@ from ._effects import (
     StreamFailed,
     Streaming,
     TimedOut,
+    Track,
 )
+from ._envelope import with_fields
 from ._upload import UploadAttempt
 from .scheduler import RequestScheduler
+from .types import Diagnostic
 
 T = TypeVar("T")
 
@@ -111,26 +114,45 @@ def _refused_coding(response: httpx.Response) -> bool:
 
 
 def _refused_unread(req: AttemptRequest, response: httpx.Response) -> bool:
-    """Whether an answer with a body is refused as oversized by its headers."""
-    if req.method == "HEAD" or response.status_code in (204, 205, 304):
+    """Whether an answer with a body is refused as oversized by its headers.
+    HEAD, 204 and 304 have none on the wire; a 205 should not have one, so its
+    length alone does not count, but a body it does have is read."""
+    if req.method == "HEAD" or response.status_code in (204, 304):
         return False
-    return _refused_coding(response) or _oversized_length(response, req.max_response_bytes)
+    return _refused_coding(response) or (
+        response.status_code != 205 and _oversized_length(response, req.max_response_bytes)
+    )
 
 
-#: The redacted URL of the request the current context is sending.
-_DISPLAY_URL: ContextVar[str | None] = ContextVar("tungsten_display_url", default=None)
+@dataclass(frozen=True, slots=True)
+class _Logged:
+    """A request being sent, its URL and the redacted form of that URL."""
+
+    request: httpx.Request
+    url: httpx.URL
+    display: str
+
+    def shown(self, arg: object) -> object:
+        # A transport may replace the request's URL before httpx logs it.
+        ours = isinstance(arg, httpx.URL) and (arg is self.request.url or arg == self.url)
+        return self.display if ours else arg
+
+
+#: The request the current context is sending.
+_LOGGED: ContextVar[_Logged | None] = ContextVar("tungsten_logged", default=None)
 
 
 class _RequestLogFilter(logging.Filter):
     """httpx logs the URL of every request at INFO, query-string credentials
     included. In the records of requests this runtime sends the URL is replaced
-    by its redacted form; every other record passes unchanged."""
+    by its redacted form; every other record passes unchanged, also one of a
+    request a custom transport makes meanwhile."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        shown = _DISPLAY_URL.get()
+        logged = _LOGGED.get()
         args = record.args
-        if shown is not None and isinstance(args, tuple):
-            record.args = tuple(shown if isinstance(a, httpx.URL) else a for a in args)
+        if logged is not None and isinstance(args, tuple):
+            record.args = tuple(logged.shown(a) for a in args)
         return True
 
 
@@ -138,12 +160,12 @@ logging.getLogger("httpx").addFilter(_RequestLogFilter())
 
 
 @contextlib.contextmanager
-def _logged_as(url: str | None) -> Generator[None, None, None]:
-    token = _DISPLAY_URL.set(url)
+def _logged_as(request: httpx.Request, display: str | None) -> Generator[None, None, None]:
+    token = _LOGGED.set(None if display is None else _Logged(request, request.url, display))
     try:
         yield
     finally:
-        _DISPLAY_URL.reset(token)
+        _LOGGED.reset(token)
 
 
 def _no_cookies() -> CookieJar:
@@ -907,6 +929,8 @@ class SyncDriver:
             return result
         if isinstance(effect, Shared):
             return self._shared(effect)
+        if isinstance(effect, Track):
+            return None  # a synchronous call is not cancelled
         raise TypeError(f"unknown effect {type(effect).__name__}")
 
     def _attempt(self, req: AttemptRequest) -> AttemptOutcome:
@@ -921,7 +945,7 @@ class SyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            with _logged_as(req.display_url):
+            with _logged_as(request, req.display_url):
                 response = self.http.send(request, stream=True)
         except Exception as error:
             return _send_failure(error)
@@ -979,13 +1003,15 @@ class AsyncDriver:
         self.http = http
         self._inflight: dict[str, asyncio.Future[str]] = {}
         #: Receives the envelope of a call cancelled while a request was in
-        #: flight (``ClientOptions.on_diagnostic``).
+        #: flight, or after it changed something
+        #: (``ClientOptions.on_diagnostic``).
         self.on_cancelled = on_cancelled
 
     async def run(self, flow: Flow[T]) -> T:
         """Run a flow that never emits to its result."""
         sent: object = None
         thrown: Exception | None = None
+        tracked: Track | None = None
         while True:
             effect = _advance(flow, sent, thrown)
             if isinstance(effect, _Finished):
@@ -993,14 +1019,19 @@ class AsyncDriver:
             if isinstance(effect, Emit):
                 flow.close()
                 raise RuntimeError("a flow emitted an item outside an iteration")
-            sent, thrown = await self._perform_cancellable(flow, effect)
+            if isinstance(effect, Track):
+                tracked, sent, thrown = effect, None, None
+                continue
+            sent, thrown = await self._perform_cancellable(flow, effect, tracked)
 
-    async def iterate(self, flow: Flow[None]) -> AsyncIterator[object]:
+    async def iterate(self, flow: Flow[None], opened: list[object] | None = None) -> AsyncIterator[object]:
         """The items a flow emits, in order. Event streams the flow opened
-        are closed when the iteration ends, however it ends."""
+        are closed when the iteration ends, however it ends; they are appended
+        to ``opened`` as they open."""
         sent: object = None
         thrown: Exception | None = None
-        opened: list[_AsyncStream] = []
+        tracked: Track | None = None
+        opened = [] if opened is None else opened
         try:
             while True:
                 effect = _advance(flow, sent, thrown)
@@ -1010,34 +1041,51 @@ class AsyncDriver:
                     sent, thrown = None, None
                     yield effect.item
                     continue
-                sent, thrown = await self._perform_cancellable(flow, effect)
+                if isinstance(effect, Track):
+                    tracked, sent, thrown = effect, None, None
+                    continue
+                sent, thrown = await self._perform_cancellable(flow, effect, tracked)
                 if isinstance(sent, Streaming):
-                    opened.append(cast(_AsyncStream, sent.stream))
+                    opened.append(sent.stream)
         finally:
             flow.close()
             for stream in opened:
-                await stream.aclose()
+                await cast(_AsyncStream, stream).aclose()
 
-    async def _perform_cancellable(self, flow: Flow[Any], effect: Effect) -> tuple[object, Exception | None]:
+    async def _perform_cancellable(
+        self, flow: Flow[Any], effect: Effect, tracked: Track | None
+    ) -> tuple[object, Exception | None]:
         """Perform an effect; when the task is cancelled while a request is
         in flight (``asyncio.timeout``, ``wait_for``), the request may have
         reached the server: the flow is finished without I/O as if the
         connection was lost, its envelope (``OUTCOME_UNKNOWN`` for a
-        mutation) goes to ``on_cancelled``, and the cancellation propagates."""
+        mutation) goes to ``on_cancelled``, and the cancellation propagates.
+        Cancelled at any other point (a wait, a later read), what the call
+        already changed, or may have, is reported."""
         try:
             return await self._perform_safely(effect)
         except asyncio.CancelledError:
             effective = effect.effect if isinstance(effect, Bounded) else effect
             if isinstance(effective, Send):
-                self._report(_drain(flow, CANCELLED_SEND))
+                # Asked first: finishing the flow records its lost requests.
+                changed = tracked.report() if tracked is not None else None
+                drained = _drain(flow, CANCELLED_SEND)
+                unknown = drained is not None and cast(Diagnostic, drained)["category"] == "OUTCOME_UNKNOWN"
+                self._report(drained if unknown or changed is None else changed)
+            elif tracked is not None:
+                self._report(tracked.report())
             flow.close()
             raise
 
     def _report(self, error: object) -> None:
         if error is None or self.on_cancelled is None:
             return
+        diagnostic = cast(Diagnostic, error)
+        remediation = (
+            f"{diagnostic['remediation']} The call was cancelled: its caller got no result and no partial."
+        )
         try:
-            result = self.on_cancelled(error)
+            result = self.on_cancelled(with_fields(diagnostic, remediation=remediation))
         except Exception:
             return
         if inspect.isawaitable(result):
@@ -1159,7 +1207,7 @@ class AsyncDriver:
         try:
             if time.monotonic() >= deadline:
                 return NotSent("deadline expired before send")
-            with _logged_as(req.display_url):
+            with _logged_as(request, req.display_url):
                 response = await _before_deadline(self.http.send(request, stream=True), deadline)
         except Exception as error:
             return _send_failure(error)

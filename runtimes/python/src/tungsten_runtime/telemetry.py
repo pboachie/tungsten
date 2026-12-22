@@ -82,8 +82,8 @@ class TelemetryEvent(TypedDict):
     #: Attempts sent, on ``operation.end``.
     attempts: int | None
     #: Decoded body bytes read of a ``call`` operation's final answer, on
-    #: ``operation.end``; None when there was no response, and for streams and
-    #: downloads.
+    #: ``operation.end``, also when that body was refused or cut off; None when
+    #: the result describes no response, and for streams and downloads.
     response_bytes: int | None
 
 
@@ -258,8 +258,6 @@ class TelemetrySpan:
         self._ended = False
         self._cancelled = False
         self._attempt_start = self._start
-        #: Decoded body bytes read of the last attempt's buffered answer.
-        self.response_bytes: int | None = None
 
     def emit(
         self,

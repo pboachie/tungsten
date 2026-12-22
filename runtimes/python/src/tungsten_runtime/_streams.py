@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from typing import Any, Generic, TypeVar, cast
@@ -292,7 +292,16 @@ class AsyncEventStream(Generic[T]):
     """The events of a stream, for an asynchronous client: ``async for`` over
     it, or ``await`` a helper."""
 
-    __slots__ = ("_active", "_cancel_event", "_cancelled", "_items", "_mutation", "_operation", "_stop")
+    __slots__ = (
+        "_active",
+        "_cancel_event",
+        "_cancelled",
+        "_items",
+        "_mutation",
+        "_opened",
+        "_operation",
+        "_stop",
+    )
 
     def __init__(
         self,
@@ -300,7 +309,9 @@ class AsyncEventStream(Generic[T]):
         stop: threading.Event,
         operation: str = "<stream>",
         mutation: bool = False,
+        opened: Sequence[object] = (),
     ) -> None:
+        self._opened = opened
         self._items = items
         self._operation = operation
         self._mutation = mutation
@@ -313,6 +324,12 @@ class AsyncEventStream(Generic[T]):
     def cancelled(self) -> bool:
         """Whether ``cancel`` was called."""
         return self._cancelled
+
+    @property
+    def opened(self) -> bool:
+        """Whether the server accepted the request: a mutation then took
+        effect, however the stream ends."""
+        return len(self._opened) > 0
 
     def cancel(self) -> None:
         """End the stream: a read in progress in another task is abandoned

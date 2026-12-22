@@ -121,7 +121,8 @@ retry waits, response bodies and verification; for `pages`, `poll` and
 restart it. No attempt starts after it expires: the call fails with `code`
 `DEADLINE_EXCEEDED`, and a mutation that was already sent reports
 `OUTCOME_UNKNOWN`, never a blind replay. A retry wait that would end after the
-deadline returns the last failure at once. For `stream()` it bounds connecting
+deadline returns the last failure at once, or the earlier `OUTCOME_UNKNOWN` of a
+mutation one of whose attempts was lost. For `stream()` it bounds connecting
 and each reconnect, never an open stream (use `idle_timeout_ms`). Token
 sources, stores and request hooks are not cancelled at the deadline, only no
 longer waited for (on `ClientCore` they run on a bounded worker pool, as for
@@ -266,8 +267,9 @@ scheduler admission (`queue`, with `reason` `admitted`, `full`, `timeout`,
 API name, operation id, enumerated values, HTTP status codes, attempt numbers
 and durations: never URLs, headers, bodies, argument values, credentials,
 confirmation tokens, tenant labels or error text. The end of a `call` operation also
-carries `response_bytes`, the decoded size of the buffered body (`None` on every other
-event, and when there was no response). The observer is called
+carries `response_bytes`, the decoded bytes read of the buffered body the result
+describes, also when it was refused or cut off (`None` on every other event, and when
+the result describes no response). The observer is called
 synchronously and never awaited; one that raises never changes the call.
 `MemoryTelemetryCollector` (thread-safe) keeps the newest events up to a capacity (default 1024, at most
 65536) and counts the ones it dropped. `preview()`, `pages()` and `poll()` are reported as
