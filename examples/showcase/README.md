@@ -24,7 +24,7 @@ flowchart LR
 ## The six at a glance
 
 <!-- showcase:begin summary -->
-Numbers from tungsten 0.1.6.
+Numbers from tungsten 0.2.0.
 
 | API | Operations | Errors / warnings / infos | MCP listing, discrete (tokens) | MCP listing, progressive (tokens) |
 |---|---:|---:|---:|---:|
@@ -51,7 +51,7 @@ Payments. The public OpenAPI description. The largest description of the six by 
 `tungsten check apis/stripe`
 
 ```text
-tungsten 0.1.6 · stripe · 1 document · 612 operations (612 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · stripe · 1 document · 612 operations (612 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/stripe.json (OpenAPI 3.0.0)
   refs     1538 schemas · 2064 edges · 7 cycles (120 recursive) · 0 cross-document
   ir       1 namespace · 233 resources · 612 operations · 9338 types · 2 auth schemes
@@ -279,7 +279,7 @@ Repositories, issues, pull requests, organizations. The api.github.com descripti
 `tungsten check apis/github`
 
 ```text
-tungsten 0.1.6 · github · 1 document · 1232 operations (1232 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · github · 1 document · 1232 operations (1232 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/github.json (OpenAPI 3.0.3)
   refs     994 schemas · 2591 edges · 0 cycles (0 recursive) · 0 cross-document
   ir       1 namespace · 680 resources · 1232 operations · 2724 types · 0 auth schemes
@@ -523,7 +523,7 @@ Messaging and voice. The core Api v2010 description (Twilio publishes one file p
 `tungsten check apis/twilio`
 
 ```text
-tungsten 0.1.6 · twilio · 1 document · 197 operations (197 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · twilio · 1 document · 197 operations (197 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/twilio.json (OpenAPI 3.0.1)
   refs     150 schemas · 43 edges · 0 cycles (0 recursive) · 0 cross-document
   ir       1 namespace · 116 resources · 197 operations · 388 types · 1 auth scheme
@@ -600,7 +600,7 @@ def create(
 <details>
 <summary>Rust</summary>
 
-`rust/twilio-sdk/src/resources/2010_04_01_accounts_messages_json.rs`
+`rust/twilio-sdk/src/resources/_2010_04_01_accounts_messages_json.rs`
 
 ```rust
 /// Send a message
@@ -690,7 +690,7 @@ def delete(self, *, account_sid: str, sid: str, opts: CallOptions | None = None)
 <details>
 <summary>Rust</summary>
 
-`rust/twilio-sdk/src/resources/2010_04_01_accounts_incoming_phone_numbers.rs`
+`rust/twilio-sdk/src/resources/_2010_04_01_accounts_incoming_phone_numbers.rs`
 
 ```rust
 /// Delete a phone-numbers belonging to the account used to make the request.
@@ -732,7 +732,7 @@ Models, assistants, files, batches. The published OpenAPI 3.1 description (YAML)
 `tungsten check apis/openai`
 
 ```text
-tungsten 0.1.6 · openai · 1 document · 359 operations (359 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · openai · 1 document · 359 operations (359 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/openai.yaml (OpenAPI 3.1.0)
   refs     2048 schemas · 3019 edges · 2 cycles (2 recursive) · 0 cross-document
   ir       1 namespace · 153 resources · 359 operations · 2757 types · 2 auth schemes
@@ -996,7 +996,7 @@ Pods, services, namespaces. The OpenAPI v3 description of the core/v1 group at r
 `tungsten check apis/kubernetes`
 
 ```text
-tungsten 0.1.6 · kubernetes · 1 document · 248 operations (248 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · kubernetes · 1 document · 248 operations (248 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/kubernetes.json (OpenAPI 3.0.0)
   refs     258 schemas · 375 edges · 0 cycles (0 recursive) · 0 cross-document
   ir       1 namespace · 78 resources · 248 operations · 258 types · 1 auth scheme
@@ -1223,7 +1223,7 @@ Channels, messages, guilds. Discord labels this description a preview of its v10
 `tungsten check apis/discord`
 
 ```text
-tungsten 0.1.6 · discord · 1 document · 246 operations (246 implemented, 0 planned, 0 gated)
+tungsten 0.2.0 · discord · 1 document · 246 operations (246 implemented, 0 planned, 0 gated)
   inputs   ../../.cache/specs/discord.json (OpenAPI 3.1.0)
   refs     538 schemas · 1272 edges · 1 cycle (1 recursive) · 0 cross-document
   ir       1 namespace · 132 resources · 246 operations · 870 types · 2 auth schemes

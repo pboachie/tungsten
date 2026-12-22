@@ -325,7 +325,8 @@ Compiler and tools:
 - TypeScript, MCP and WebMCP: a property, security scheme or webhook named
   `__proto__` is no longer lost in generated code.
 - Rust: an SDK compiles when a top-level resource is named like a keyword
-  (`/type`, `/match`, `/mod`), or a child resource or an operation is named
+  (`/type`, `/match`, `/mod`) or starts with a digit (as in the Twilio API), or a
+  child resource or an operation is named
   `client` or `new`.
 - Ruby: an SDK loads when a property name is a single digit or holds no ASCII
   letter or digit.
