@@ -218,7 +218,8 @@ pub(super) struct ConvertOptions<'a> {
     pub shell_dialect: &'a str,
     pub har_origin: Option<&'a str>,
     pub har_paths: Option<&'a Path>,
-    /// Reviewed HAR path templates recorded by an earlier conversion; used
+    /// Reviewed HAR path templates recorded by an earlier conversion, by the
+    /// digest of the captured path (by the path itself up to 0.1.6); used
     /// when `har_paths` names no file.
     pub har_path_map: Option<&'a std::collections::BTreeMap<String, String>>,
     pub include_prefix: &'a [String],
@@ -355,7 +356,20 @@ pub(super) fn convert(
             settings.insert("har_origin".into(), origin.into());
         }
         if !path_templates.is_empty() {
-            settings.insert("har_paths".into(), serde_json::json!(path_templates));
+            // A captured path can hold an identifier or a secret, and the report
+            // is a file to commit: record its digest only.
+            let recorded: std::collections::BTreeMap<String, &String> = path_templates
+                .iter()
+                .map(|(path, template)| {
+                    let key = if path.starts_with("blake3:") {
+                        path.clone()
+                    } else {
+                        tungsten_contract::har::path_digest(path)
+                    };
+                    (key, template)
+                })
+                .collect();
+            settings.insert("har_paths".into(), serde_json::json!(recorded));
         }
         let options = tungsten_contract::har::HarOptions {
             origin: args.har_origin.map(str::to_owned),

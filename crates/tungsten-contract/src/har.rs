@@ -14,7 +14,9 @@ pub struct HarOptions {
     /// Literal path prefixes; exclusions win. Empty includes all selected paths.
     pub include_prefixes: Vec<String>,
     pub exclude_prefixes: Vec<String>,
-    /// Explicitly reviewed literal path -> path template mapping.
+    /// Explicitly reviewed literal path -> path template mapping. A key may also
+    /// be the [`path_digest`] of a literal path, so that a saved mapping holds no
+    /// captured identifier.
     pub path_templates: BTreeMap<String, String>,
     /// Reviewed route templates such as `/items/{id}`. A literal path without an
     /// explicit `path_templates` entry uses the most literal matching template; a
@@ -325,6 +327,12 @@ fn selected_url(url: &url::Url) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// `blake3:` and the digest of a captured literal path, for a saved mapping. It
+/// hides the path from a reader; a short or predictable one can be guessed.
+pub fn path_digest(path: &str) -> String {
+    format!("blake3:{}", blake3::hash(path.as_bytes()).to_hex())
+}
+
 /// The most literal reviewed route template matching `path`, if any.
 fn route_template<'a>(path: &str, routes: &'a [String]) -> Result<Option<&'a String>, Diagnostic> {
     let parts: Vec<_> = path.split('/').collect();
@@ -371,7 +379,11 @@ fn reviewed_path(
     notes: &mut BTreeSet<CaptureNote>,
     used_routes: &mut BTreeSet<String>,
 ) -> Result<(String, Vec<ParameterEvidence>), Diagnostic> {
-    let template = match options.path_templates.get(path) {
+    let template = match options
+        .path_templates
+        .get(path)
+        .or_else(|| options.path_templates.get(&path_digest(path)))
+    {
         Some(template) => template,
         None => match route_template(path, &options.route_templates)? {
             Some(template) => {
