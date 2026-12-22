@@ -238,8 +238,9 @@ published; use the explicit
 Target `runtime_path` values resolve from the generated package or crate
 directory; see the target's installation guidance.
 
-Kotlin, F# and Dart need the 0.1.3 or newer compiler. The Dart runtime is not
-on pub.dev yet, so set `runtime_path` to the matching `runtimes/dart` source.
+Kotlin, F# and Dart need the 0.1.3 or newer compiler. The Dart runtime is
+published on pub.dev from 0.2.0; with an older compiler, set `runtime_path` to the
+matching `runtimes/dart` source.
 
 Targets and the mock server (`tungsten mock`) share one IR. Generated-package and contract checks exercise each language, but source availability and passing shared scenarios do not establish complete validation, protocol or distribution parity. Unsupported features can vary by target. Review all compiler diagnostics: `--strict` rejects warnings, including unsupported `if`/`then`/`else` constraints, but informational diagnostics can still describe other unsupported features. Local checks do not establish live API acceptance or registry installation readiness.
 
@@ -432,6 +433,7 @@ load on Node 20 because it needs `module.stripTypeScriptTypes` (Node 22.13 or
 | C# SDK | [`Tungsten.Runtime`](https://www.nuget.org/packages/Tungsten.Runtime/0.2.0) | `dotnet add package Tungsten.Runtime --version 0.2.0` |
 | F# SDK | [`Tungsten.Runtime.FSharp`](https://www.nuget.org/packages/Tungsten.Runtime.FSharp/0.2.0) | `dotnet add package Tungsten.Runtime.FSharp --version 0.2.0` |
 | Ruby SDK | [`tungsten-runtime`](https://rubygems.org/gems/tungsten-runtime/versions/0.2.0) | `gem install tungsten-runtime --version 0.2.0` |
+| Dart SDK | [`tungsten_runtime`](https://pub.dev/packages/tungsten_runtime) | `dart pub add tungsten_runtime:^0.2.0` |
 | Go SDK | [`github.com/pboachie/tungsten/runtimes/go`](https://pkg.go.dev/github.com/pboachie/tungsten/runtimes/go) | `go get github.com/pboachie/tungsten/runtimes/go@v0.2.0` |
 
 Verify a TypeScript runtime installation with

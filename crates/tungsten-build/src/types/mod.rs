@@ -57,7 +57,7 @@ pub(crate) const MAX_FLATTENED_FIELDS: usize = 500_000;
 /// Maximum bytes those copies may hold in names, documentation, defaults,
 /// patterns and inline values: one long description that thousands of
 /// schemas inherit is few fields and much memory.
-pub(crate) const MAX_FLATTENED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_FLATTENED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Converts schemas to IR types, memoizing named types by reference target
 /// so each `components/schemas` entry becomes exactly one `NamedType`.

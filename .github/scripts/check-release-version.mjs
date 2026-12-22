@@ -80,7 +80,7 @@ for (const [path, pattern, wanted] of [
   [options, /RUST_RUNTIME_REQ: &str = "([^"]+)"/, version],
   ["crates/tungsten-emit/src/tool_catalog/package.rs", /runtime_range\.unwrap_or_else\(\|\| "([^"]+)"/, `^${version}`],
   ["crates/tungsten-cli/src/commands/init_setup_python.rs", /"tungsten-runtime([^"]+)"/, pythonRange],
-  ["runtimes/mcp-python/pyproject.toml", /"tungsten-runtime([^"]+)"/, pythonRange],
+  ["runtimes/mcp-python/pyproject.toml", /"tungsten-runtime([<>=][^"]+)"/, pythonRange],
 ]) assert.equal(capture(path, pattern), wanted, `${path}: default runtime does not match release ${version}`);
 
 // Identity headers must describe the same runtime as the package metadata.
@@ -95,4 +95,11 @@ for (const [path, pattern] of [
   ["runtimes/go/client.go", /const Version\s*=\s*"([^"]+)"/],
   ["runtimes/ruby/lib/tungsten/runtime/version.rb", /VERSION\s*=\s*"([^"]+)"/],
 ]) expect(path, capture(path, pattern));
+for (const name of ["mcp", "webmcp"]) {
+  const path = `runtimes/${name}/package-lock.json`;
+  const peers = JSON.parse(readFileSync(path, "utf8")).packages[""].peerDependencies ?? {};
+  for (const [dependency, range] of Object.entries(peers)) {
+    if (dependency.startsWith("@elysra/")) assert.equal(range, `^${version}`, `${path}: ${dependency} peer mismatch`);
+  }
+}
 console.log(`Release manifests and runtime identities match ${tag || `workspace ${version}`}`);

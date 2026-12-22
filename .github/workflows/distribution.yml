@@ -164,9 +164,17 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           image=ghcr.io/pboachie/tungsten
           # A re-run of the release must not replace an image people already use.
-          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && docker buildx imagetools inspect "$image:${TAG#v}" > /dev/null 2>&1; then
-            echo "::notice::$image:${TAG#v} is already published"
-            exit 0
+          # Attest it again and move `latest` when due: an earlier run can have
+          # stopped after the push. Only a definite "not found" means absent.
+          existing=
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            if docker buildx imagetools inspect "$image:${TAG#v}" --format '{{.Manifest.Digest}}' > "$RUNNER_TEMP/existing" 2> "$RUNNER_TEMP/inspect-error"; then
+              existing=$(cat "$RUNNER_TEMP/existing")
+              python3 -c 'import re,sys; assert re.fullmatch(r"sha256:[0-9a-f]{64}", sys.argv[1]), "unexpected image digest"' "$existing"
+            elif ! grep -Eq ': not found$|manifest unknown' "$RUNNER_TEMP/inspect-error"; then
+              cat "$RUNNER_TEMP/inspect-error" >&2
+              exit 1
+            fi
           fi
           set -- --tag "$image:${TAG#v}"
           # `latest` follows the newest published stable release only: TAG must
@@ -182,6 +190,12 @@ jobs:
           PY
           )
           if [ -n "$newest" ] && [ "$TAG" = "$newest" ]; then set -- "$@" --tag "$image:latest"; fi
+          if [ -n "$existing" ]; then
+            echo "::notice::$image:${TAG#v} is already published"
+            if [ $# -gt 2 ]; then docker buildx imagetools create --tag "$image:latest" "$image@$existing"; fi
+            echo "digest=$existing" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile --label "org.opencontainers.image.source=https://github.com/pboachie/tungsten" --label "org.opencontainers.image.version=${TAG#v}" "$@" --metadata-file "$RUNNER_TEMP/build-metadata.json" --push distribution/container
           digest=$(python3 -c 'import json,os,re; d=json.load(open(os.environ["RUNNER_TEMP"]+"/build-metadata.json"))["containerimage.digest"]; assert re.fullmatch(r"sha256:[0-9a-f]{64}", d), "unexpected image digest"; print(d)')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"

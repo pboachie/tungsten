@@ -163,9 +163,11 @@ const SECRET_KEYS: [&str; 17] = [
 /// Keys whose unquoted `key: value` may hold spaces and separators.
 const PHRASE_KEYS: [&str; 4] = ["password", "passwd", "passphrase", "secret"];
 /// Headers whose unquoted value is replaced whole.
-const HEADERS: [&str; 4] = [
+const HEADERS: [&str; 6] = [
     "cookie",
+    "cookies",
     "set-cookie",
+    "set-cookies",
     "authorization",
     "proxy-authorization",
 ];
@@ -177,6 +179,8 @@ pub(crate) fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
     let mut count = 0;
     let mut out = String::with_capacity(text.len());
     let mut in_key = false;
+    // The indentation of a credential key whose value is on the next lines.
+    let mut block: Option<Block> = None;
     for line in text.split_inclusive('\n') {
         let line = line.trim_end_matches(['\n', '\r']);
         let lower = line.to_ascii_lowercase();
@@ -192,6 +196,19 @@ pub(crate) fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
             }
             continue;
         }
+        if let Some(open) = &block {
+            let indent = line.len() - line.trim_start().len();
+            if line.trim().is_empty() || indent > open.indent && (open.literal || !is_entry(line)) {
+                if !line.trim().is_empty() {
+                    count += 1;
+                    out.push_str(&line[..indent]);
+                    out.push_str(REDACTED);
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        block = opens_block(&lower);
         let mut line: String = line
             .chars()
             .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
@@ -213,6 +230,38 @@ pub(crate) fn redact(text: &str, secrets: &Secrets) -> (String, usize) {
         out.pop();
     }
     (out, count)
+}
+
+/// A credential key whose value follows on more indented lines.
+struct Block {
+    indent: usize,
+    /// `|` or `>`: every line is text, also one that looks like `key: value`.
+    literal: bool,
+}
+
+/// Whether `lower` is `password:` or `password: |` (YAML), without a value.
+fn opens_block(lower: &str) -> Option<Block> {
+    let (key, value) = lower.trim_end().split_once(':')?;
+    let name = key.trim_start().trim_start_matches("- ");
+    if !SECRET_KEYS.iter().any(|secret| name.contains(secret)) {
+        return None;
+    }
+    let value = value.split(" #").next().unwrap_or_default().trim();
+    let literal = value.starts_with(['|', '>'])
+        && value[1..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '+' || c == '-');
+    (literal || value.is_empty()).then(|| Block {
+        indent: lower.len() - lower.trim_start().len(),
+        literal,
+    })
+}
+
+/// Whether a line nested under a key is itself `key: value` or `- item`, so
+/// that redacting assignments covers it.
+fn is_entry(line: &str) -> bool {
+    let line = line.trim();
+    line.ends_with(':') || line.contains(": ") || line.starts_with('#')
 }
 
 /// Replaces `scheme://...` up to whitespace or a quote.
@@ -263,7 +312,21 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             while i < bytes.len() && b"\"' \t\\".contains(&bytes[i]) {
                 i += 1;
             }
-            if i >= bytes.len() || !b":=".contains(&bytes[i]) {
+            let whole = whole_name(&lower, at, name_end);
+            // `--password value` on a command line.
+            if whole.starts_with("--")
+                && i > name_end
+                && !b":=-".contains(&bytes[i.min(bytes.len() - 1)])
+            {
+                spans.push(value_span(bytes, name_end + 1));
+                continue;
+            }
+            // `["Cookie", "a=1"]`: a header as a pair of strings.
+            let pair = i < bytes.len()
+                && bytes[i] == b','
+                && i > name_end
+                && (HEADERS.contains(&whole) || whole.contains('-'));
+            if i >= bytes.len() || !b":=".contains(&bytes[i]) && !pair {
                 continue;
             }
             let quoted_key = bytes[name_end..i].iter().any(|b| b"\"'".contains(b));
@@ -277,10 +340,11 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
             }
             // `session_cookie=` or `X-Cookie:` holds the same kind of value as
             // a header, but often within a structured line.
-            let like_header = name.ends_with("cookie") || name.ends_with("authorization");
+            let like_header = name.ends_with("cookie")
+                || name.ends_with("cookies")
+                || name.ends_with("authorization");
             let header = like_header
-                && (colon && HEADERS.contains(&whole_name(&lower, at, name_end))
-                    || lower[i..].starts_with("digest "));
+                && (colon && HEADERS.contains(&whole) || lower[i..].starts_with("digest "));
             let phrase = like_header || colon && PHRASE_KEYS.contains(&key);
             spans.push(if quote_at(bytes, i).is_some() || !phrase {
                 value_span(bytes, i)
@@ -310,6 +374,10 @@ fn redact_assignments(line: &str, count: &mut usize) -> String {
     }
     for scheme in SCHEMES {
         for (at, _) in lower.match_indices(scheme) {
+            // `--token` is a flag, handled above.
+            if lower[..at].ends_with("--") {
+                continue;
+            }
             let start = at + scheme.len();
             spans.push(value_span(bytes, start));
         }

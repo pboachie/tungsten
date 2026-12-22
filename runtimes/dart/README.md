@@ -258,8 +258,8 @@ of event JSON and runs at most `maxCollect` (60 s); a dropped stream reconnects
   a file-backed OAuth token store.
 - The default idempotency store is process-local (`MemoryIdempotencyStore`);
   `FileIdempotencyStore` (see Durable automatic keys) is the durable one.
-- `tungsten_runtime` is not published on pub.dev. Use the path dependency in
-  Install from source.
+- `tungsten_runtime` is published on pub.dev from 0.2.0. For an earlier version,
+  use the path dependency in Install from source.
 
 ### Schema features and fallback types
 
