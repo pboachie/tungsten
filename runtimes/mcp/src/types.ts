@@ -244,7 +244,9 @@ export interface HttpOptions {
   /** Largest request body in bytes. Default 4 MiB. */
   maxBodyBytes?: number;
   /** A session with no open request or stream for this long is closed
-   * (clients that vanish without DELETE). 0 disables. Default 1800000. */
+   * (clients that vanish without DELETE). 0 disables it: use that, not a
+   * huge value, to keep sessions (at most 2^31-1, about 24.8 days,
+   * counts). Default 1800000. */
   idleTimeoutMs?: number;
 }
 

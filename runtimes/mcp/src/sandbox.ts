@@ -21,7 +21,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 
-import { createDriver, startFailure, type SandboxEngine, type SandboxOutcome, type SandboxRunBase } from "./protocol.js";
+import { cancelledRun, createDriver, startFailure, type SandboxEngine, type SandboxOutcome, type SandboxRunBase } from "./protocol.js";
 import { runWasm } from "./wasm.js";
 
 export { type SandboxCall, type SandboxEngine, type SandboxLateResult, type SandboxOutcome } from "./protocol.js";
@@ -305,12 +305,14 @@ export interface SandboxRun extends SandboxRunBase {
 
 /** Run one script on the engine `run.engine` (default deno); never throws. */
 export async function runSandboxed(run: SandboxRun): Promise<SandboxOutcome> {
+  if (run.signal?.aborted) return cancelledRun();
   if (run.engine === "wasm") return runWasm(run);
   let dir: string | null = null;
   try {
     dir = await mkdtemp(join(tmpdir(), "tungsten-run-"));
     await writeFile(join(dir, "main.ts"), mainModule(run.code));
-    return await execute(run, dir);
+    // Cancelled while the files were written: the script never starts.
+    return run.signal?.aborted ? cancelledRun() : await execute(run, dir);
   } catch (error) {
     return startFailure(`The sandbox could not start (${error instanceof Error ? error.message : String(error)}).`);
   } finally {

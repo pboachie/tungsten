@@ -105,7 +105,7 @@ import {
 } from "./util.js";
 import { RUNTIME_VERSION } from "./version.js";
 
-type Failure = { ok: false; error: Diagnostic; partial?: unknown };
+type Failure = { ok: false; error: Diagnostic; partial?: unknown; applied?: string[] };
 type Step<T> = { ok: true; value: T } | Failure;
 
 const METHODS: ReadonlySet<string> = new Set(["GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE", "QUERY"]);
@@ -129,6 +129,8 @@ const DEFAULT_MACRO_BUDGET_MS = 30_000;
 const MACRO_PAGE_LIMIT = 100;
 /** Same-origin redirects followed for one read attempt. */
 const pageRequestUrls = new WeakMap<object, string>();
+/** The decoded body bytes behind a result, by its metadata or its diagnostic (telemetry). */
+const answerBytes = new WeakMap<object, number>();
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
@@ -197,6 +199,10 @@ interface Prepared {
   secrets: Set<string>;
   /** The authorization-code scheme whose stored token this request carries. */
   oauth: string | null;
+  /** The client-credentials tokens this request carries, by scheme. */
+  clientTokens: ReadonlyMap<string, string>;
+  /** The last unknown outcome of this mutation's attempts, kept across an OAuth resend. */
+  unknown?: Failure;
   /** A streamed body (`body` is then null): each attempt reads it anew. */
   upload: UploadSource | null;
 }
@@ -227,8 +233,14 @@ function uploadFailure(op: OperationDescriptor, callCtx: CallContext, sent: Uplo
 /** The note on a failure that is not retried because its one-shot upload was read. */
 function oneShotSpent(failure: Failure): Failure {
   const note = " The upload body is one-shot and was already read, so it was not sent again; pass UploadSource.recreatable(...) to allow retries.";
-  return { ...failure, error: { ...failure.error, remediation: `${failure.error.remediation}${note}` } };
+  const error = { ...failure.error, remediation: `${failure.error.remediation}${note}` };
+  const bytes = answerBytes.get(failure.error);
+  if (bytes !== undefined) answerBytes.set(error, bytes);
+  return { ...failure, error };
 }
+
+/** Largest client-credentials token response, in decoded bytes. */
+const MAX_CLIENT_TOKEN_RESPONSE_BYTES = 1024 * 1024;
 
 /** Reconnects of a dropped stream when `ClientOptions.maxReconnects` is unset. */
 const DEFAULT_MAX_RECONNECTS = 3;
@@ -485,7 +497,7 @@ function observableBody(encoding: string, encoded: { body: BodyInit | null; disp
   }
   if (!changed) return encoded.body;
   if (encoding === "form" && isRecord(encoded.display)) {
-    return new URLSearchParams(Object.entries(encoded.display).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)])).toString();
+    return new URLSearchParams(Object.entries(encoded.display).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((item): [string, string] => [k, typeof item === "string" ? item : JSON.stringify(item)]))).toString();
   }
   return typeof encoded.display === "string" ? encoded.display : JSON.stringify(encoded.display);
 }
@@ -687,11 +699,12 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     return result;
   }
 
-  /** Only a `call` reports its final HTTP status. */
+  /** Only a `call` reports its final HTTP status and body size. */
   #endSpan(span: TelemetrySpan, result: Result<unknown>, opts: CallOptions | undefined, call: boolean): void {
     try {
       const status = !call ? null : result.ok ? result.meta.status : result.error.http_status;
-      span.end(result.ok ? null : result.error, !result.ok && (opts as CallOptions | undefined)?.signal?.aborted === true, status);
+      span.end(result.ok ? null : result.error, !result.ok && (opts as CallOptions | undefined)?.signal?.aborted === true, status,
+        call ? answerBytes.get(result.ok ? result.meta : result.error) ?? null : null);
     } catch {
       // Telemetry never changes the call.
     }
@@ -1049,13 +1062,13 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
    * `rejected` stands when nothing could be refreshed. */
   async #retryRejected<T>(prepared: Prepared, rejected: Failure, opts: CallOptions, stream: boolean | "bytes" = false, idleMs?: number): Promise<Result<T>> {
     const interrupted = this.#beforeDispatch(prepared.op, opts);
-    if (interrupted) return interrupted;
+    if (interrupted) return prepared.unknown ?? interrupted;
     if (prepared.upload !== null && !prepared.upload.sendable) return oneShotSpent(rejected);
     const scheme = prepared.oauth;
     const current = prepared.headers.get("Authorization");
     if (scheme === null || current === undefined || !current.startsWith("Bearer ")) return rejected;
     const token = await this.#untilDeadline(this.#oauth.refreshAfterRejection(scheme, current.slice("Bearer ".length)), opts);
-    if (token === CALLER_CANCELLED) return this.#callerCancelled(prepared.op);
+    if (token === CALLER_CANCELLED) return prepared.unknown ?? this.#callerCancelled(prepared.op);
     if (token === DEADLINE_EXPIRED || token === null) return rejected;
     prepared.headers.set("Authorization", `Bearer ${token}`, true);
     prepared.secrets.add(token);
@@ -1296,7 +1309,13 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     const authTarget = urlOverride ?? (typeof this.options.baseUrl === "string" ? this.options.baseUrl : this.api.servers?.find(s => typeof s === "string"));
     const span = (opts as StepOptions)[TELEMETRY_SPAN];
     const authStart = performance.now();
-    const auth = await this.#untilDeadline(resolveAuth(this.api, op, isRecord(this.options.auth) ? this.options.auth : {}, method, this.#tokenSource,
+    const clientTokens = new Map<string, string>();
+    const tokens: TokenSource = async (scheme, config) => {
+      const token = await this.#tokenSource(scheme, config);
+      if (config.flow !== "authorizationCode") clientTokens.set(scheme.name, token);
+      return token;
+    };
+    const auth = await this.#untilDeadline(resolveAuth(this.api, op, isRecord(this.options.auth) ? this.options.auth : {}, method, tokens,
       insecureHttp(authTarget, this.options.allowInsecureHttp) ? INSECURE_HTTP_AUTH : null), opts);
     if (auth === DEADLINE_EXPIRED) {
       const expired = this.#deadlineExpired(op, "while authenticating");
@@ -1344,7 +1363,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
       encoded = await encodeBody(op.body ?? null, value, (display) => {
         const bodyPaths = sensitiveBodyPaths(op);
         return redactSensitiveKeys(bodyPaths.includes("") ? REDACTED : redactPaths(display, bodyPaths.filter((p) => p !== "")));
-      });
+      }, op.agent.idempotency.policy === "content_hash");
     } catch (error) {
       if (error instanceof SerializationError) {
         return this.#validation(op, error.parameter === "body" && op.body?.shape.kind === "arg" ? [op.body.shape.arg] : [], error.value, error.expected, `Pass ${error.parameter} as ${error.expected}.`);
@@ -1416,6 +1435,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         hiddenQuery: [...auth.plan.query.map((q) => q.name), ...op.params.filter((x) => x.in === "query" && x.sensitive === true).map((x) => x.wire)],
         secrets: addAll(secrets, headers.secrets()),
         oauth: auth.oauth,
+        clientTokens,
         upload,
       },
     };
@@ -1698,7 +1718,11 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
       redirect: "manual",
       timeoutMs: bounded(this.options.timeoutMs, DEFAULT_TIMEOUT_MS, 1),
       signal: undefined,
+      maxResponseBytes: MAX_CLIENT_TOKEN_RESPONSE_BYTES,
     });
+    if (outcome.kind === "response" && outcome.bodyFailure === "oversized") {
+      throw new TokenError(`The OAuth2 token endpoint for ${name} returned a response larger than ${MAX_CLIENT_TOKEN_RESPONSE_BYTES} bytes.`);
+    }
     if (outcome.kind !== "response" || outcome.body === null) {
       throw new TokenError(`The OAuth2 token endpoint for ${name} could not be reached; check network access and the token URL.`);
     }
@@ -1714,6 +1738,14 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     return token;
   }
 
+  /** Forget the cached client-credentials tokens a 401 answered, unless a
+   * newer token has replaced them; the next call fetches a new one. */
+  #dropRejectedTokens(prepared: Prepared): void {
+    for (const [scheme, token] of prepared.clientTokens) {
+      if (this.#tokenCache.get(scheme)?.token === token) this.#tokenCache.delete(scheme);
+    }
+  }
+
   // -------------------------------------------------------------- sending
 
   async #send<T>(prepared: Prepared, opts: CallOptions, stream: boolean | "bytes" = false, idleMs?: number): Promise<Result<T>> {
@@ -1724,7 +1756,9 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     const timeoutMs = this.#timeout(opts);
     const span = (opts as StepOptions)[TELEMETRY_SPAN];
     let attempts = 0;
-    let previousMutationFailure: Failure | undefined;
+    // The failure an interrupted retry returns: the last unknown outcome of
+    // this mutation, else the last failure.
+    let previousMutationFailure: Failure | undefined = prepared.unknown;
     for (;;) {
       const beforeAttempt = this.#beforeDispatch(op, opts);
       if (beforeAttempt) return previousMutationFailure ?? beforeAttempt;
@@ -1760,8 +1794,11 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
       let sending: UploadAttempt | null = upload === null ? null : upload.attempt();
       let current = { url: prepared.url, method: prepared.method, body: sending?.stream ?? prepared.body };
       let handedOff = false;
+      let bytes: number | undefined;
       // Set when a redirect is not followed because the one-shot upload cannot be sent again.
       let unreplayed = false;
+      // Set when the server cannot have received this attempt's request.
+      let unsent = false;
       try {
         // Redirects are never followed by fetch: it would forward custom
         // credential headers (API keys, CSRF headers) to another origin. A
@@ -1811,7 +1848,11 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
           });
         }
         const callCtx: CallContext = { api: this.api, op, key: prepared.key, keyHeader: prepared.keyHeader, attempts, check };
-        result = (sending === null ? null : uploadFailure(op, callCtx, sending, mutation)) ?? await this.#classify<T>(callCtx, prepared, outcome, ctx, timeoutMs, unreplayed);
+        const incomplete = sending === null ? null : uploadFailure(op, callCtx, sending, mutation);
+        unsent = incomplete !== null ? incomplete.error.category !== "OUTCOME_UNKNOWN" : outcome.kind === "not_sent" || (outcome.kind === "aborted" && !outcome.sent);
+        if (outcome.kind === "response" && outcome.status === 401) this.#dropRejectedTokens(prepared);
+        if (outcome.kind === "response") bytes = outcome.stream === undefined ? outcome.received : undefined;
+        result = incomplete ?? await this.#classify<T>(callCtx, prepared, outcome, ctx, timeoutMs, unreplayed);
         if (permit !== null) {
           if (!result.ok && result.error.category === "RATE_LIMITED") permit.settle(result.error.retry_after_ms);
           else if (outcome.kind === "response") permit.settle(undefined);
@@ -1825,24 +1866,35 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         if (!handedOff) permit?.release();
       }
       span?.attemptEnd(attemptNumber, attemptStart, result.ok ? null : result.error, !result.ok && opts.signal?.aborted === true, result.ok ? result.meta.status : result.error.http_status);
-      if (result.ok) { pageRequestUrls.set(result.meta, current.url); return result; }
+      if (result.ok) {
+        delete prepared.unknown;
+        pageRequestUrls.set(result.meta, current.url);
+        if (bytes !== undefined) answerBytes.set(result.meta, bytes);
+        return result;
+      }
       const error = scrubDiagnostic(result.error, prepared.secrets);
+      if (bytes !== undefined) answerBytes.set(error, bytes);
       const done = (): Failure => (result.partial === undefined ? fail(error) : { ok: false, error, partial: result.partial });
       // An interruption before a retry cannot undo an earlier mutation's
       // possible effect. Later definite failures do not resolve that uncertainty.
       if (mutation && (previousMutationFailure?.error.category !== "OUTCOME_UNKNOWN" || error.category === "OUTCOME_UNKNOWN")) {
         previousMutationFailure = done();
+        if (error.category === "OUTCOME_UNKNOWN") prepared.unknown = previousMutationFailure;
       }
-      if (previousMutationFailure && this.#beforeDispatch(op, opts)) return previousMutationFailure;
+      // An answer to this attempt is reported as it is. An attempt that was
+      // never sent says nothing about an earlier one that may have taken effect.
+      const last = (): Failure => (unsent ? prepared.unknown : undefined) ?? done();
       // The policy is only needed once an attempt failed; most calls never get here.
       const retries = this.#retryOptions(op);
-      if (opts.signal?.aborted === true || attempts > retries.max || !RETRY_CATEGORIES.has(error.category)) return done();
-      if (error.retryable === "never" || error.retryable === "after_remediation") return done();
-      if (mutation && !protectedReplay) return done();
-      if (prepared.upload !== null && !prepared.upload.sendable) return oneShotSpent(done());
+      if (attempts > retries.max || !RETRY_CATEGORIES.has(error.category)) return last();
+      if (error.retryable === "never" || error.retryable === "after_remediation") return last();
+      if (mutation && !protectedReplay) return last();
+      if (previousMutationFailure && this.#beforeDispatch(op, opts)) return previousMutationFailure;
+      if (opts.signal?.aborted === true) return last();
+      if (prepared.upload !== null && !prepared.upload.sendable) return oneShotSpent(last());
       let delay: number;
       if (retries.honorRetryAfter && error.retry_after_ms !== null) {
-        if (error.retry_after_ms > retries.maxMs) return done();
+        if (error.retry_after_ms > retries.maxMs) return last();
         delay = error.retry_after_ms;
       } else {
         const ceiling = Math.min(retries.maxMs, retries.baseMs * 2 ** (attempts - 1));
@@ -1850,7 +1902,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         delay = retries.jitter === "none" ? ceiling : retries.jitter === "equal" ? ceiling / 2 + (random * ceiling) / 2 : random * ceiling;
       }
       // Callers sharing a quota share one retry budget.
-      if (this.#scheduler !== null && !this.#scheduler.allowRetry(this.#scopeKey(prepared.url))) return previousMutationFailure ?? done();
+      if (this.#scheduler !== null && !this.#scheduler.allowRetry(this.#scopeKey(prepared.url))) return last();
       for (const m of this.#middleware()) {
         try {
           await m.onRetry?.(ctx, error);
@@ -2625,7 +2677,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     // Ids delivered so far, to skip the replay of a server that ignores Last-Event-ID.
     const delivered = new Set<string>();
     let replaying = false;
-    const interrupted = (kind: "timeout" | "aborted" | "lost" | "idle"): StreamItem<T> => {
+    const interrupted = (kind: "timeout" | "aborted" | "lost" | "idle"): Failure => {
       const callCtx: CallContext = {
         api: this.api,
         op,
@@ -2791,9 +2843,12 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
           return;
         }
         if (resumeId !== null) prep.headers.set("Last-Event-ID", resumeId);
+        // A reconnect that is never sent says nothing about the mutation: the server accepted it.
+        const cut = interrupted(drop === "idle" ? "idle" : "lost");
+        if (mutation) prep.unknown = cut;
         const again = await this.#send<unknown>(prep, streamOpts, true, idleMs);
         if (!again.ok) {
-          yield fail(again.error);
+          yield again === cut && opts.signal?.aborted === true ? interrupted("aborted") : fail(again.error);
           return;
         }
         meta = again.meta;
@@ -2901,7 +2956,8 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         retryable: "never", remediation: "The caller cancelled the poll.",
       })));
       if (opts.signal?.aborted) interrupt();
-      if (budget > 0) timer = setTimeout(() => {
+      // A budget beyond what a timer can hold is checked after each read.
+      if (budget > 0 && budget <= MAX_TIMER_MS) timer = setTimeout(() => {
         controller.abort();
         resolve(fail(diagnostic(op.id, isMutation(op) ? "OUTCOME_UNKNOWN" : "TRANSPORT_FAILED", {
           retryable: "never", remediation: "The polling budget expired during the call.",
@@ -2909,6 +2965,8 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
       }, budget);
     });
     let last: Result<T> | undefined;
+    // An observation of a polled mutation that succeeded was applied, whatever ends the poll.
+    const stopped = (failure: Failure): Failure => (isMutation(op) && last?.ok === true ? { ...failure, applied: [op.id] } : failure);
     try {
       for (;;) {
         const once: StepOptions = { ...opts, signal: controller.signal, verify: false,
@@ -2917,7 +2975,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         const result = await Promise.race([call, expired]);
         if (!result.ok) {
           if (budget > 0 && performance.now() - started >= budget && last?.ok && !isMutation(op)) return { ...last, timedOut: true };
-          return result;
+          return stopped(result);
         }
         last = result;
         const elapsed = performance.now() - started;
@@ -2925,9 +2983,9 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         if (evaluatePredicate(until, result.value)) return { ...result, timedOut: false };
         if (budget === 0 || elapsed + interval > budget) return { ...result, timedOut: true };
         if (!(await sleep(interval, controller.signal))) {
-          if (opts.signal?.aborted) return fail(diagnostic(op.id, "TRANSPORT_FAILED", {
+          if (opts.signal?.aborted) return stopped(fail(diagnostic(op.id, "TRANSPORT_FAILED", {
             retryable: "never", remediation: "The caller cancelled the poll between observations.",
-          }));
+          })));
           return { ...result, timedOut: true };
         }
         if (budget > 0 && performance.now() - started >= budget) return { ...result, timedOut: true };
@@ -3157,18 +3215,21 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     const produced: Record<string, unknown> = {};
     /** Completed mutating steps that a rerun of the macro would apply again. */
     const unprotected: string[] = [];
+    /** Completed mutating steps, whether or not a rerun would apply them again. */
+    const applied: string[] = [];
+    const stopped = (failure: Failure): Failure => (applied.length > 0 ? { ...failure, applied: [...applied] } : failure);
     let keyUsed = false;
     let meta: ResponseMeta = { status: 0, headers: {}, requestId: null, attempts: 0 };
     for (const [index, { step, op }] of steps.entries()) {
       const args = this.#stepArgs(macro, step, op, scope as Scope);
       if (!isRecord(args)) {
-        return fail(
+        return stopped(fail(
           diagnostic(name, "VALIDATION_FAILED", {
             failed_parameter: "input",
             expected: "an object",
             remediation: `Step ${index + 1} of ${name} does not evaluate to an argument object.`,
           }),
-        );
+        ));
       }
       const usesKey = op.agent?.idempotency?.policy === "caller_owned" || op.agent?.idempotency?.policy === "auto";
       const { confirm: _confirm, ...rest } = opts;
@@ -3191,7 +3252,10 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         if (result.ok) {
           value = result.timedOut === true ? null : result.value;
           meta = result.meta;
-        } else failure = result.error;
+        } else {
+          failure = result.error;
+          if (result.applied !== undefined) applied.push(...result.applied);
+        }
       } else if (step.kind === "paginate") {
         const items: unknown[] = [];
         const limit = Math.floor(bounded(step.max_pages, MACRO_PAGE_LIMIT, 1, 10_000));
@@ -3199,6 +3263,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         for await (const page of this.#pages<unknown>(op, args, stepOpts)) {
           if (!page.ok) {
             failure = page.error;
+            if (pages > 0 && isMutation(op)) applied.push(op.id);
             break;
           }
           items.push(...page.value.items);
@@ -3238,14 +3303,17 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         // The envelope names what was called (the macro); the remediation
         // names the step that failed.
         const error: Diagnostic = { ...failure, operation: name, remediation, retryable, next_action: nextAction };
-        return kept.length > 0 ? { ok: false, error, partial: { ...produced } } : fail(error);
+        return stopped(kept.length > 0 ? { ok: false, error, partial: { ...produced } } : fail(error));
       }
       completed.push(op.id);
       if (typeof step.as === "string" && step.as !== "") {
         scope[step.as] = value;
         produced[step.as] = value;
       }
-      if (isMutation(op) && !this.#rerunProtected(op, stepOpts)) unprotected.push(op.id);
+      if (isMutation(op)) {
+        applied.push(op.id);
+        if (!this.#rerunProtected(op, stepOpts)) unprotected.push(op.id);
+      }
     }
     return { ok: true, value: evaluateExpr(macro.output, scope as Scope) as T, meta };
   }

@@ -16,6 +16,8 @@ export const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 /** Longest wait for calls still in flight when a script ends. */
 const MAX_SETTLE_MS = 10000;
+/** The longest delay a timer honours; a larger one fires after about 1 ms. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** One client call of a script, listed when it starts; `ok` is null while
  * it is still in flight (its outcome unknown). */
@@ -33,7 +35,7 @@ export interface SandboxLateResult {
   result: { ok: boolean; [key: string]: unknown };
 }
 
-export type FailReason = "error" | "timeout" | "memory" | "exit" | "spawn" | "protocol";
+export type FailReason = "error" | "timeout" | "memory" | "exit" | "spawn" | "protocol" | "cancelled";
 
 export type SandboxOutcome =
   | { status: "done"; value: unknown; logs: string[]; calls: SandboxCall[]; unreceived: SandboxLateResult[] }
@@ -50,6 +52,8 @@ export interface SandboxRunBase {
   timeoutMs: number;
   memoryMb: number;
   maxCalls: number;
+  /** Ends the script when it aborts; nothing more is called. */
+  signal?: AbortSignal | undefined;
   /** Executes one client call; returns `{ok, value}` or `{ok: false, error}`. */
   call(method: "invoke" | "preview", name: unknown, args: unknown): Promise<{ ok: boolean; [key: string]: unknown }>;
   /** Called with the limit exceeded instead of `call` once `maxCalls` is reached. */
@@ -101,6 +105,7 @@ export function createDriver(run: SandboxRunBase, transport: Transport): Driver 
     if (ended) return;
     ended = true;
     clearTimeout(timer);
+    run.signal?.removeEventListener("abort", cancel);
     transport.stop();
     const settle =
       inflight.size === 0
@@ -115,7 +120,9 @@ export function createDriver(run: SandboxRunBase, transport: Transport): Driver 
     void settle.then(() => resolveOutcome({ ...ending, logs: [...logs], calls: calls.map((c) => ({ ...c })), unreceived: [...unreceived] }));
   };
   const fail = (reason: FailReason, message: string): void => finish({ status: "failed", reason, message });
-  const timer = setTimeout(() => fail("timeout", timeoutMessage(run.timeoutMs)), run.timeoutMs);
+  const timer = setTimeout(() => fail("timeout", timeoutMessage(run.timeoutMs)), Math.min(MAX_TIMER_MS, run.timeoutMs));
+  const cancel = (): void => fail("cancelled", CANCELLED_MESSAGE);
+  run.signal?.addEventListener("abort", cancel, { once: true });
   let used = 0;
   const message = (line: string): void => {
     if (ended) return;
@@ -203,6 +210,13 @@ export function createDriver(run: SandboxRunBase, transport: Transport): Driver 
 /** The message of a script that ran past its wall-clock limit. */
 export function timeoutMessage(timeoutMs: number): string {
   return `The script ran longer than ${timeoutMs} ms and was stopped.`;
+}
+
+const CANCELLED_MESSAGE = "The client cancelled the script or closed the session.";
+
+/** The outcome of a run cancelled before it started. */
+export function cancelledRun(): SandboxOutcome {
+  return { ...startFailure(CANCELLED_MESSAGE), reason: "cancelled" } as SandboxOutcome;
 }
 
 /** The outcome of a run that could not start. */
