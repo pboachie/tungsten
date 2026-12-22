@@ -54,6 +54,11 @@ pub(crate) const MAX_BUILD_DEPTH: usize = 4096;
 /// grows with the square of its length; past the limit it is a TG0105 error.
 pub(crate) const MAX_FLATTENED_FIELDS: usize = 500_000;
 
+/// Maximum bytes those copies may hold in names, documentation, defaults,
+/// patterns and inline values: one long description that thousands of
+/// schemas inherit is few fields and much memory.
+pub(crate) const MAX_FLATTENED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Converts schemas to IR types, memoizing named types by reference target
 /// so each `components/schemas` entry becomes exactly one `NamedType`.
 #[derive(Debug)]
@@ -70,6 +75,8 @@ pub struct TypeBuilder<'a> {
     expanding: BTreeSet<RefTarget>,
     /// Fields copied from `allOf` members so far.
     flattened_fields: usize,
+    /// Bytes those fields hold ([`MAX_FLATTENED_BYTES`]).
+    flattened_bytes: usize,
     /// Named-type builds in progress (nesting depth).
     depth: usize,
     /// Memoized [`TypeBuilder::admits_null`] answers.
@@ -210,6 +217,7 @@ impl<'a> TypeBuilder<'a> {
             doc_namespace: BTreeMap::new(),
             expanding: BTreeSet::new(),
             flattened_fields: 0,
+            flattened_bytes: 0,
             depth: 0,
             null_estimates: BTreeMap::new(),
             diagnostics: Diagnostics::new(),

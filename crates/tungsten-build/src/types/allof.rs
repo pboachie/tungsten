@@ -36,19 +36,23 @@
 //! Referenced members that are already built reuse their shape instead of
 //! being converted again, and a member referenced twice counts once, so
 //! flattening converts each schema once. The fields copied into flattened
-//! records have a budget per project ([`MAX_FLATTENED_FIELDS`]); past it the
-//! remaining `allOf` schemas are treated as any (TG0105, reported once).
+//! records have a budget per project, in fields ([`MAX_FLATTENED_FIELDS`])
+//! and in bytes ([`MAX_FLATTENED_BYTES`]); past either the remaining `allOf`
+//! schemas are treated as any (TG0105, reported once).
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 use tungsten_core::Diagnostic;
-use tungsten_ir::{Additional, Constraints, Field, Primitive, Shape, TypeRef};
+use tungsten_ir::{Additional, Constraints, Doc, Field, Ident, Primitive, Shape, TypeRef};
 use tungsten_openapi::RefTarget;
 
 use super::convert::{FieldAt, presence, split_presence, union_members};
 use super::schema::{self, JsonType, Object};
-use super::{At, Body, Conv, MAX_FLATTENED_FIELDS, Resolved, State, TypeBuilder, child, names};
+use super::{
+    At, Body, Conv, MAX_FLATTENED_BYTES, MAX_FLATTENED_FIELDS, Resolved, State, TypeBuilder, child,
+    names,
+};
 
 /// How deep `same_type` compares inline shapes.
 const MAX_COMPARE_DEPTH: usize = 16;
@@ -229,14 +233,14 @@ impl<'a> TypeBuilder<'a> {
         members: Vec<Member>,
         hint: &[String],
     ) -> Conv {
-        if self.flattened_fields > MAX_FLATTENED_FIELDS {
+        if self.flattening_exhausted() {
             return Conv::shape(Shape::Any);
         }
         let mut parts = vec![];
         for (i, m) in members.iter().enumerate() {
             match self.member_parts(ns, target, m, hint, target) {
                 Some(p) => {
-                    if !self.charge_fields(p.fields.len(), target) {
+                    if !self.charge_fields(&p, target) {
                         return Conv::shape(Shape::Any);
                     }
                     parts.push(p);
@@ -299,23 +303,39 @@ impl<'a> TypeBuilder<'a> {
         }
     }
 
-    /// Charge fields copied for the `allOf` schema at `target` to the
+    /// Whether the project's budget for flattened fields is used up.
+    fn flattening_exhausted(&self) -> bool {
+        self.flattened_fields > MAX_FLATTENED_FIELDS || self.flattened_bytes > MAX_FLATTENED_BYTES
+    }
+
+    /// Charge what a member adds to the `allOf` schema at `target` to the
     /// project's budget. False when it is used up: TG0105 at the schema that
     /// did, nothing at those after it or waiting for it.
-    fn charge_fields(&mut self, count: usize, target: &RefTarget) -> bool {
-        if self.flattened_fields > MAX_FLATTENED_FIELDS {
+    fn charge_fields(&mut self, parts: &Parts, target: &RefTarget) -> bool {
+        if self.flattening_exhausted() {
             return false;
         }
-        self.flattened_fields += count;
-        if self.flattened_fields <= MAX_FLATTENED_FIELDS {
+        self.flattened_fields += parts.fields.len();
+        self.flattened_bytes += fields_bytes(&parts.fields) + additional_bytes(&parts.additional);
+        if !self.flattening_exhausted() {
             return true;
         }
+        let (limit, help) = if self.flattened_fields > MAX_FLATTENED_FIELDS {
+            (
+                format!("{MAX_FLATTENED_FIELDS} fields"),
+                "shorten the chain of schemas that each extend the next one",
+            )
+        } else {
+            (
+                format!("{MAX_FLATTENED_BYTES} bytes of descriptions, defaults and other values"),
+                "shorten the long descriptions or defaults of the properties that many schemas inherit",
+            )
+        };
         let message = format!(
-            "flattening `allOf` copies more than {MAX_FLATTENED_FIELDS} fields in this project; this type, and every `allOf` still to be flattened, is treated as any"
+            "flattening `allOf` copies more than {limit} in this project; this type, and every `allOf` still to be flattened, is treated as any"
         );
         self.report(
-            Diagnostic::error("TG0105", message)
-                .with_help("shorten the chain of schemas that each extend the next one"),
+            Diagnostic::error("TG0105", message).with_help(help),
             &target.doc_pointer(),
         );
         false
@@ -655,6 +675,99 @@ impl<'a> TypeBuilder<'a> {
             (x, y) => x == y,
         }
     }
+}
+
+/// Bytes that copies of `fields` hold outside the fields themselves.
+fn fields_bytes(fields: &[Field]) -> usize {
+    fields
+        .iter()
+        .map(|f| {
+            f.wire_name.len()
+                + ident_bytes(&f.name)
+                + type_bytes(&f.ty)
+                + f.default.as_ref().map_or(0, value_bytes)
+                + doc_bytes(&f.doc)
+                + constraints_bytes(&f.constraints)
+        })
+        .sum()
+}
+
+fn ident_bytes(name: &Ident) -> usize {
+    name.wire.len() + name.words.iter().map(String::len).sum::<usize>()
+}
+
+fn doc_bytes(doc: &Option<Doc>) -> usize {
+    let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    doc.as_ref()
+        .map_or(0, |d| len(&d.summary) + len(&d.description))
+}
+
+fn constraints_bytes(c: &Constraints) -> usize {
+    c.pattern.as_ref().map_or(0, String::len)
+}
+
+fn additional_bytes(additional: &Additional) -> usize {
+    match additional {
+        Additional::Typed { values } => type_bytes(values),
+        Additional::Closed | Additional::Open => 0,
+    }
+}
+
+/// A named type is shared, an inline one is copied with its field.
+fn type_bytes(ty: &TypeRef) -> usize {
+    let TypeRef::Inline(shape) = ty else {
+        return 0;
+    };
+    match shape.as_ref() {
+        Shape::Primitive { constraints, .. } => constraints_bytes(constraints),
+        Shape::Enum { values, .. } => values
+            .iter()
+            .map(|v| value_bytes(&v.value) + ident_bytes(&v.name) + doc_bytes(&v.doc))
+            .sum(),
+        Shape::Const { value } => value_bytes(value),
+        Shape::Array { items, .. } => type_bytes(items),
+        Shape::Map { values } => type_bytes(values),
+        Shape::Record { fields, additional } => {
+            size_of_val(fields.as_slice()) + fields_bytes(fields) + additional_bytes(additional)
+        }
+        Shape::Union(union) => {
+            size_of_val(union.variants.as_slice())
+                + union
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        ident_bytes(&v.name)
+                            + type_bytes(&v.ty)
+                            + v.tag.as_ref().map_or(0, String::len)
+                    })
+                    .sum::<usize>()
+        }
+        Shape::Intersection { members } => {
+            size_of_val(members.as_slice()) + members.iter().map(type_bytes).sum::<usize>()
+        }
+        Shape::Nullable { inner } => type_bytes(inner),
+        Shape::Any | Shape::Never => 0,
+    }
+}
+
+/// Bytes of a JSON value: its texts, and the size of every value in it, so
+/// that a long list of small numbers counts as what it takes.
+fn value_bytes(value: &Value) -> usize {
+    let mut bytes = 0;
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        bytes += size_of::<Value>();
+        match v {
+            Value::Object(m) => {
+                bytes += m.keys().map(String::len).sum::<usize>();
+                stack.extend(m.values());
+            }
+            Value::Array(a) => stack.extend(a),
+            Value::String(s) => bytes += s.len(),
+            Value::Number(_) | Value::Bool(_) | Value::Null => {}
+        }
+    }
+    bytes
 }
 
 /// The JSON type a primitive's values have.

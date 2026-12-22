@@ -170,6 +170,10 @@ tungsten starts with the job's privileges. So:
   is unsandboxed code.
 - Inputs reach the shell through environment variables, never by expression
   interpolation, so a branch name or input value cannot inject commands.
+- File names, manifest values, diagnostics and git messages cannot run
+  workflow commands: the step prints everything but its own groups and
+  annotations with command processing stopped (`::stop-commands::` with a
+  random token). The log therefore shows `::stop-commands::` lines.
 - The action needs `contents: read` only, uses no secrets and writes nothing
   to the repository. Use the `pull_request` trigger, not `pull_request_target`,
   and keep publishing or deploying in a separate workflow that runs on trusted
