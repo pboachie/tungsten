@@ -22,7 +22,7 @@ mod release;
 mod table;
 
 use tungsten_core::{Diagnostic, Diagnostics};
-use tungsten_emit::{CommentStyle, FileSet, TargetConfig, header};
+use tungsten_emit::{CommentStyle, FileSet, TargetConfig, header, one_line};
 use tungsten_ir::naming::{self, Case, Role, Target};
 use tungsten_ir::{AuthScheme, Ident, Ir};
 
@@ -80,7 +80,7 @@ fn cargo_toml(ir: &Ir, opts: &Options, bin: &str, package: &str, kit: &Dep, stam
         "description = {}\n",
         toml_str(&format!(
             "Command-line client for the {} API.",
-            tungsten_ir::title_stem(&ir.api.title)
+            tungsten_ir::title_stem(&one_line(&ir.api.title))
         ))
     ));
     s.push_str(&format!(
@@ -121,7 +121,7 @@ fn main_rs(ir: &Ir, opts: &Options, stamp: &str) -> String {
          \x20       .collect();\n\
          \x20   tungsten_cli_kit::run(&table::spec(), argv, {client}::new).await\n\
          }}\n",
-        title = tungsten_ir::title_stem(&ir.api.title).replace('\n', " "),
+        title = tungsten_ir::title_stem(&one_line(&ir.api.title)),
         lib = opts.lib_name(),
         client = client_type(ir),
     )

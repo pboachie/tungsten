@@ -50,13 +50,14 @@ mod resources;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tungsten_core::{Diagnostic, Diagnostics};
+use tungsten_emit::one_line;
 use tungsten_emit::sdk::{
     ArgSource, ClientPlan, InputSource, MemberKind, SdkPlan, StatusBody, SuccessPlan, TypeKind,
     UnionPlan,
 };
 use tungsten_ir::{AuthScheme, BodyEncoding, Presence, Shape, StatusMatch};
 
-use crate::dart::{Code, Expr, contains_word, directive, one_line, str_lit};
+use crate::dart::{Code, Expr, contains_word, directive, str_lit};
 use crate::models::Dt;
 use crate::options::RUNTIME_PACKAGE;
 use crate::{Gen, Library};

@@ -5,7 +5,7 @@
 //! without being formatted).
 
 use serde_json::Value;
-use tungsten_emit::Writer;
+use tungsten_emit::{Writer, comment_text, is_bidi_control};
 use tungsten_ir::Doc;
 
 /// rustfmt's `max_width`.
@@ -17,7 +17,8 @@ const STRUCT_WIDTH: usize = 18;
 /// rustfmt's `short_array_element_width_threshold`.
 const SHORT_ELEMENT: usize = 10;
 
-/// A double-quoted Rust string literal.
+/// A double-quoted Rust string literal. rustc denies raw bidirectional
+/// controls (`text_direction_codepoint_in_literal`), so they are escaped.
 pub(crate) fn string_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -29,7 +30,9 @@ pub(crate) fn string_lit(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() || is_bidi_control(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -84,10 +87,10 @@ where
         .join("\n\n")
 }
 
-/// Text that is safe inside `///` lines: tabs become spaces and carriage
-/// returns vanish.
+/// Text that is safe inside `///` lines: tabs become spaces, characters
+/// rustc rejects there (a bare CR, bidirectional controls) are gone.
 fn doc_clean(text: &str) -> String {
-    text.replace('\r', "").replace('\t', "    ")
+    comment_text(text).replace('\t', "    ")
 }
 
 /// Write `text` as `///` lines at the current indentation (nothing for
@@ -107,8 +110,12 @@ pub(crate) fn doc(w: &mut Writer, text: &str) {
     }
 }
 
-/// A raw string literal holding `text` (with enough `#` to be safe).
+/// A raw string literal holding `text` (with enough `#` to be safe); text
+/// a raw string cannot hold is an escaped literal.
 pub(crate) fn raw_string(text: &str) -> String {
+    if text.contains(|c: char| (c.is_control() && c != '\n') || is_bidi_control(c)) {
+        return string_lit(text);
+    }
     let mut hashes = 1;
     let mut run = 0;
     let mut after_quote = false;

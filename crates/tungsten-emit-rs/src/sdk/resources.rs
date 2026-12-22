@@ -9,7 +9,7 @@
 //! reached through accessor methods that borrow the client:
 //! `client.webhooks().rotate(request, &opts).await`.
 
-use tungsten_emit::Writer;
+use tungsten_emit::{Writer, one_line};
 use tungsten_ir::{IdempotencyKind, OperationStatus, Safety};
 
 use super::ops::{
@@ -570,10 +570,7 @@ pub(crate) fn resource_file(
     let mut w = Writer::new("    ");
     w.line(header);
     w.blank();
-    w.line(format!(
-        "//! Resource `{}`.",
-        r.res.path_prefix.replace('\n', " ")
-    ));
+    w.line(format!("//! Resource `{}`.", one_line(&r.res.path_prefix)));
     let uses = imports_for(&code, &[], None, &extra);
     if !uses.is_empty() {
         w.blank();
@@ -786,7 +783,7 @@ pub(crate) fn client_file(plan: &Plan<'_>, has_macros: bool, header: &str) -> St
     w.blank();
     w.line(format!(
         "//! Client of the {} API.",
-        tungsten_ir::title_stem(&ir.api.title).replace('\n', " ")
+        tungsten_ir::title_stem(&one_line(&ir.api.title))
     ));
     let uses = imports_for(&code, &["Descriptors"], None, &extra);
     if !uses.is_empty() {

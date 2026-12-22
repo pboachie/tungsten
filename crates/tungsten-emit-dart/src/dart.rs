@@ -10,6 +10,7 @@
 //! comma (recursively), so the formatter has nothing to change.
 
 use serde_json::Value;
+use tungsten_emit::{comment_text, is_bidi_control};
 
 /// The line width of `dart format`.
 pub const WIDTH: usize = 80;
@@ -28,7 +29,7 @@ pub fn str_lit(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' || c == '\u{2028}' || c == '\u{2029}' => {
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' || is_bidi_control(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -84,11 +85,6 @@ pub fn const_lit(v: &Value) -> String {
     }
 }
 
-/// Text collapsed to one line.
-pub fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Whether `word` occurs in `text` as a whole Dart identifier (`$` and `_`
 /// are identifier characters; `a.Word` counts, since a prefixed name uses
 /// the word).
@@ -122,12 +118,6 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     /// A named argument `name: value`.
     Named(String, Box<Expr>),
-}
-
-/// Whether a source line ends at this character; a doc comment must not
-/// continue past it.
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 impl Expr {
@@ -245,12 +235,12 @@ impl Code {
     /// `/// ` doc comment lines of a text; blank lines of the text become
     /// `///`.
     pub fn doc(&mut self, text: &str) {
+        let text = comment_text(text);
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        let text = text.replace("\r\n", "\n");
-        for l in text.split(is_line_terminator) {
+        for l in text.lines() {
             let l = l.trim_end();
             if l.is_empty() {
                 self.line("///");

@@ -9,7 +9,7 @@ import (
 
 // readme is the generated package's README.md.
 func (g *gen) readme(namespaces []*nsPlan) string {
-	title := orDefault(g.ir.API.Title, g.ir.API.Name.Wire)
+	title := orDefault(oneLine(g.ir.API.Title), g.ir.API.Name.Wire)
 	var b strings.Builder
 	line := func(format string, args ...any) {
 		fmt.Fprintf(&b, format, args...)

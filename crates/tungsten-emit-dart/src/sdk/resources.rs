@@ -3,11 +3,12 @@
 //! the client's `ClientCore`, with a method per operation, its preview,
 //! pages and stream members, and a getter per child resource.
 
+use tungsten_emit::one_line;
 use tungsten_emit::sdk::MemberKind;
 use tungsten_emit::sdk::descriptors::safety_str;
 use tungsten_ir::Doc;
 
-use crate::dart::{Code, Expr, one_line, str_lit};
+use crate::dart::{Code, Expr, str_lit};
 use crate::models::{Dt, equality, field_line, one_param_ctor};
 use crate::{Gen, Library};
 

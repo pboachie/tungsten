@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Ruby source helpers: literals and comments.
 
-use tungsten_emit::Writer;
+use tungsten_emit::{Writer, comment_text, is_bidi_control};
 
 /// A double-quoted Ruby string literal of `text`: `\`, `"` and `#` (which
 /// could start an interpolation) are escaped, control characters are
@@ -17,7 +17,7 @@ pub fn str_lit(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+            c if c.is_control() || is_bidi_control(c) => {
                 out.push_str(&format!("\\u{:04X}", c as u32));
             }
             c => out.push(c),
@@ -30,6 +30,7 @@ pub fn str_lit(text: &str) -> String {
 /// Comment lines (`# ...`) of a text, at the writer's indentation. Blank
 /// lines of the text become `#`.
 pub fn comment(w: &mut Writer, text: &str) {
+    let text = comment_text(text);
     let text = text.trim();
     if text.is_empty() {
         return;
@@ -42,9 +43,4 @@ pub fn comment(w: &mut Writer, text: &str) {
             w.line(format!("# {line}"));
         }
     }
-}
-
-/// Text collapsed to one line.
-pub fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

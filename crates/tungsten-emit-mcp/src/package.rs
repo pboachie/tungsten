@@ -12,8 +12,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
-use tungsten_emit::schema::collapse_whitespace;
-use tungsten_emit::{CommentStyle, header};
+use tungsten_emit::{CommentStyle, header, one_line, xml_comment};
 use tungsten_ir::Ir;
 
 use crate::budget::{Budget, INDEX_BUDGET};
@@ -110,9 +109,9 @@ pub(crate) fn custom_template() -> String {
     .to_string()
 }
 
-/// The display title of the API.
-fn title(ir: &Ir) -> String {
-    let t = collapse_whitespace(&ir.api.title);
+/// The display title of the API, on one line.
+pub(crate) fn title(ir: &Ir) -> String {
+    let t = one_line(&ir.api.title);
     if t.is_empty() {
         ir.api.name.wire.clone()
     } else {
@@ -360,7 +359,7 @@ pub(crate) fn env_example(ir: &Ir) -> String {
     ));
     for (name, what) in variables(ir) {
         out.push('\n');
-        out.push_str(&format!("# {}\n", what.replace('`', "")));
+        out.push_str(&format!("# {}\n", one_line(&what.replace('`', ""))));
         out.push_str(&format!("{name}=\n"));
     }
     out
@@ -397,7 +396,7 @@ pub(crate) fn readme(ir: &Ir, opts: &Options, manifest: &McpManifest, budget: &B
     let title = tungsten_ir::title_stem(&title);
     let mut out = String::new();
     out.push_str("<!--\n");
-    for l in header(CommentStyle::DoubleSlash, ir).lines() {
+    for l in xml_comment(&header(CommentStyle::DoubleSlash, ir)).lines() {
         out.push_str(l.trim_start_matches("//").trim_start());
         out.push('\n');
     }
@@ -449,7 +448,7 @@ pub(crate) fn readme(ir: &Ir, opts: &Options, manifest: &McpManifest, budget: &B
     out.push_str("Credentials are read from the environment only, never from arguments; `.env.example` lists every variable. Set only those of the schemes your operations need.\n\n");
     out.push_str("| Variable | Meaning |\n|---|---|\n");
     for (name, what) in variables(ir) {
-        out.push_str(&format!("| `{name}` | {what} |\n"));
+        out.push_str(&format!("| `{name}` | {} |\n", one_line(&what)));
     }
     out.push('\n');
 

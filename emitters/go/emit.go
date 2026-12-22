@@ -33,13 +33,27 @@ func newGen(ir *IR, opts options) *gen {
 		byID:   map[string]*goType{},
 		inline: map[*Shape]*goType{},
 		byOp:   map[string]*opPlan{},
-		consts: map[*goType][]string{},
+		consts: map[*goType][]string{}, untagged: map[*Field]bool{},
 	}
 	return g
 }
 
 // clientMembers are the methods every Client has.
 var clientMembers = append([]string{"Core", "OAuth"}, dispatchMethods...)
+
+// inputName is an input's file name as the header line shows it: a character
+// that could end the comment, hide or reorder text is written as an escape.
+func inputName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if hiddenRune(r) || r == 0x2028 || r == 0x2029 {
+			fmt.Fprintf(&b, "\\u{%x}", r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 func (g *gen) header() string {
 	var b strings.Builder
@@ -58,7 +72,7 @@ func (g *gen) header() string {
 		if len(digest) > 12 {
 			digest = digest[:12]
 		}
-		inputs = append(inputs, k+" "+digest)
+		inputs = append(inputs, inputName(k)+" "+digest)
 	}
 	if len(inputs) > 0 {
 		fmt.Fprintf(&b, "// Inputs: %s\n", strings.Join(inputs, ", "))
@@ -389,11 +403,8 @@ func (g *gen) writeRequest(w *writer, p *opPlan) {
 	w.line("type %s struct {", p.request)
 	for _, a := range p.params {
 		docComment(w, a.goName, a.param.Doc, paramDoc(a.param, a.key, a.location)...)
-		tag := a.key
-		if !a.param.Required {
-			tag += ",omitempty"
-		}
-		w.line("%s %s `json:%s`", a.goName, a.goType, goString(tag))
+		tag, _ := jsonTag(a.key, !a.param.Required)
+		w.line("%s %s %s", a.goName, a.goType, structTag(tag))
 	}
 	if b := p.body; b != nil {
 		if b.merged != nil {
@@ -403,15 +414,12 @@ func (g *gen) writeRequest(w *writer, p *opPlan) {
 					notes = append(notes, "Sensitive: never log it.")
 				}
 				docComment(w, f.goName, f.field.Doc, notes...)
-				w.line("%s %s `json:%s`", f.goName, f.goType, goString(f.tag))
+				w.line("%s %s %s", f.goName, f.goType, structTag(f.tag))
 			}
 		} else {
-			tag := b.arg
-			if !b.required {
-				tag += ",omitempty"
-			}
+			tag, _ := jsonTag(b.arg, !b.required)
 			w.comment(fmt.Sprintf("%s is the request body, sent as %s.", b.goName, b.content.MediaType))
-			w.line("%s %s `json:%s`", b.goName, b.goType, goString(tag))
+			w.line("%s %s %s", b.goName, b.goType, structTag(tag))
 		}
 	}
 	w.line("}")
