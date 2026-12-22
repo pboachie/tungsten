@@ -103,8 +103,10 @@ applies. Transport, retries, validation and diagnostics are the Java runtime's.
   what blocking work is only checked when it returns, are the
   [Java runtime's](../java/README.md#limits).
 - **Strings.** `min_length` and `max_length` count Unicode code points, and a
-  `pattern` is a `java.util.regex` expression; a pattern Java cannot check is
-  accepted and reported as `PATTERN_UNCHECKED`. Both come from the Java runtime.
+  `pattern` is a `java.util.regex` expression, except that `$` matches only at
+  the end of the value, not before a final line terminator; a pattern Java
+  cannot check is accepted and reported as `PATTERN_UNCHECKED`. Both come from
+  the Java runtime.
 - **Platform.** JVM only, Java 17 bytecode; there is no Kotlin/Native
   or Kotlin/JS target. The build pins the Kotlin compiler in
   `build.gradle.kts`.

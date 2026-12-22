@@ -366,7 +366,11 @@ public final class ClientCore {
         return response;
     }
 
-    /** Sends a request whose stored OAuth2 token was rejected (401) once more, refreshed. */
+    /**
+     * Sends a request whose stored OAuth2 token was rejected (401) once more, refreshed. A refresh
+     * that the caller or the call deadline stopped says nothing about an earlier attempt whose
+     * outcome is unknown.
+     */
     private Result.Ok<Object> resendRejected(Prepared p, TungstenException rejected, CallOptions opts) {
         String scheme = p.oauth;
         p.oauth = null;
@@ -376,7 +380,7 @@ public final class ClientCore {
         }
         String token = authResolver.refreshAfterRejection(scheme, current.substring("Bearer ".length()));
         if (token == null) {
-            throw rejected;
+            throw p.lost != null && (Thread.currentThread().isInterrupted() || Deadline.expired()) ? p.lost : rejected;
         }
         p.headers.set("Authorization", "Bearer " + token, true);
         p.secrets.add(token);

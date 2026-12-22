@@ -41,24 +41,25 @@ public sealed partial class ClientCore
     private const int MaxOAuthRereads = 8;
 
     /// <summary>
-    /// No token was handed out yet, so an ordinary acquisition that only a refresh of the same login
-    /// overtook reads the store again within its time; a logout or a new login refuses it.
+    /// No token was handed out yet, so an acquisition that only a refresh of the same login overtook
+    /// reads the store again within its time; a logout or a new login refuses it. An explicit refresh
+    /// (<paramref name="force"/> without a <paramref name="rejected"/> token) is refused too.
     /// </summary>
-    internal async Task<(string? Token, TokenFailure? Failure)> StoredTokenInnerAsync(string scheme, bool force, CancellationToken ct)
+    internal async Task<(string? Token, TokenFailure? Failure)> StoredTokenInnerAsync(string scheme, bool force, CancellationToken ct, string? rejected = null)
     {
         var origin = OAuthLoginOf(scheme);
         long started = Stopwatch.GetTimestamp();
         for (int reads = 0; ; reads++)
         {
-            var (token, failure, superseded) = await AcquireStoredTokenAsync(scheme, force, ct).ConfigureAwait(false);
-            if (!superseded || force || reads == MaxOAuthRereads || Stopwatch.GetElapsedTime(started) >= TokenAttemptTimeout() || OAuthLoginOf(scheme) != origin)
+            var (token, failure, superseded) = await AcquireStoredTokenAsync(scheme, force, rejected, ct).ConfigureAwait(false);
+            if (!superseded || (force && rejected is null) || reads == MaxOAuthRereads || Stopwatch.GetElapsedTime(started) >= TokenAttemptTimeout() || OAuthLoginOf(scheme) != origin)
             {
                 return (token, failure);
             }
         }
     }
 
-    private async Task<(string? Token, TokenFailure? Failure, bool Superseded)> AcquireStoredTokenAsync(string scheme, bool force, CancellationToken ct)
+    private async Task<(string? Token, TokenFailure? Failure, bool Superseded)> AcquireStoredTokenAsync(string scheme, bool force, string? rejected, CancellationToken ct)
     {
         if (ct.IsCancellationRequested) return (null, new("OAuth token acquisition was canceled by the caller.", false), false);
         var version = OAuthVersionOf(scheme);
@@ -66,7 +67,7 @@ public sealed partial class ClientCore
         if (!OAuthVersionCurrent(scheme, version)) return (null, OAuthSessionChanged(), true);
         if (stored is null) return (null, new($"No OAuth2 token is stored for {scheme}; begin a managed AuthorizationUrl attempt and complete it with its handle, full callback URL and owning session binding.", false), false);
         bool fresh = stored.ExpiresAt is null || stored.ExpiresAt > Now() + ExpirySkewMs;
-        if (fresh && !force) return (stored.AccessToken, null, false);
+        if ((fresh && !force) || (rejected is not null && stored.AccessToken != rejected)) return (stored.AccessToken, null, false);
         var key = (scheme, version);
         OAuthRefreshFlight flight;
         bool owner = false;
@@ -104,15 +105,11 @@ public sealed partial class ClientCore
         flight.Result.TrySetResult(result);
     }
 
+    /// <summary>The token to use instead of one the server rejected; null when there is none.</summary>
     internal async Task<string?> RefreshAfterRejectionAsync(string scheme, string rejected, CancellationToken ct)
     {
-        var version = OAuthVersionOf(scheme);
-        var stored = ReadToken(scheme);
-        if (stored is null || !OAuthVersionCurrent(scheme, version)) return null;
-        if (stored.AccessToken != rejected) return stored.AccessToken;
-        if (string.IsNullOrEmpty(stored.RefreshToken)) return null;
-        var (token, problem) = await StoredTokenAsync(scheme, true, ct).ConfigureAwait(false);
-        return problem is null ? token : null;
+        var (token, failure) = await StoredTokenInnerAsync(scheme, true, ct, rejected).ConfigureAwait(false);
+        return failure is null ? token : null;
     }
 
     private static bool SameOAuthToken(StoredToken? current, StoredToken previous) =>

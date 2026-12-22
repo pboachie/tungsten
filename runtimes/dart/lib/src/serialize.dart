@@ -349,6 +349,51 @@ abstract final class _Serialize {
     return out;
   }
 
+  /// The form fields that are sent, still structured, so that redaction
+  /// reaches values inside objects and arrays.
+  static Map<String, Object?> _sentForm(Map<Object?, Object?> value) {
+    final out = <String, Object?>{};
+    for (final e in value.entries) {
+      var item = e.value;
+      if (item is List) {
+        item = [
+          for (final x in item)
+            if (x != null) x,
+        ];
+        if (item.isEmpty) continue;
+      }
+      if (item != null) out['${e.key}'] = item;
+    }
+    return out;
+  }
+
+  /// Redacted form fields as shown: each value as text, a repeated key as an
+  /// array of every value sent.
+  static Object? _shownForm(Object? redacted) => redacted is! Map
+      ? redacted
+      : <String, Object?>{
+          for (final e in redacted.entries)
+            '${e.key}': switch (e.value) {
+              [final only] => scalar(only),
+              final List<Object?> all => [for (final x in all) scalar(x)],
+              final item => scalar(item),
+            },
+        };
+
+  /// Redacted multipart fields as shown: objects as they are, other values
+  /// as text.
+  static Object? _shownParts(Object? redacted) {
+    Object? part(Object? x) => x is Map ? x : scalar(x);
+    if (redacted is! Map) return redacted;
+    return <String, Object?>{
+      for (final e in redacted.entries)
+        '${e.key}': switch (e.value) {
+          final List<Object?> all => [for (final x in all) part(x)],
+          final item => part(item),
+        },
+    };
+  }
+
   /// Encodes a body per its descriptor; a [_SerializationError] when the
   /// value does not fit. [redact] renders the shown body.
   static Object encodeBody(
@@ -368,21 +413,12 @@ abstract final class _Serialize {
           for (final (k, v) in list)
             '${encodeFormComponent(k)}=${encodeFormComponent(v)}',
         ].join('&');
-        // A repeated key is shown as an array of every value sent.
-        final shown = <String, Object?>{};
-        for (final (k, v) in list) {
-          shown[k] = switch (shown[k]) {
-            null => v,
-            final List<Object?> all => [...all, v],
-            final first => [first, v],
-          };
-        }
         final bytes = utf8.encode(text);
         return _Encoded(
           empty: false,
           bytes: bytes,
           contentType: media,
-          display: redact(shown),
+          display: _shownForm(redact(_sentForm(value as Map))),
           hashed: bytes,
         );
       case 'multipart':
@@ -537,12 +573,12 @@ abstract final class _Serialize {
               headers: headers,
             ),
           );
-          shown.add(scalar(x));
+          shown.add(x);
         } else {
           parts.add(
             _Part(k, _PartKind.text, text: scalar(x), headers: headers),
           );
-          shown.add(scalar(x));
+          shown.add(x);
         }
       }
       display[k] = item is List ? shown : (shown.isEmpty ? null : shown.first);
@@ -550,7 +586,7 @@ abstract final class _Serialize {
     return _Encoded(
       empty: false,
       parts: parts,
-      display: redact(display),
+      display: _shownParts(redact(display)),
       hashed: utf8.encode(Json.canonical(value)),
     );
   }

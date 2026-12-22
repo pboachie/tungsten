@@ -452,6 +452,75 @@ func formPairs(v any, parameter string) ([]pair, *serializationError) {
 	return out, nil
 }
 
+// sentForm is the form fields that are sent, still structured, so that
+// redaction reaches values inside objects and arrays.
+func sentForm(v any) any {
+	fields := NewObject()
+	o, ok := v.(*Object)
+	if !ok {
+		return fields
+	}
+	for _, k := range o.keys {
+		item := o.vals[k]
+		if list, ok := item.([]any); ok {
+			var kept []any
+			for _, x := range list {
+				if x != nil {
+					kept = append(kept, x)
+				}
+			}
+			if len(kept) > 0 {
+				fields.Set(k, kept)
+			}
+		} else if item != nil {
+			fields.Set(k, item)
+		}
+	}
+	return fields
+}
+
+// shownForm is redacted form fields as shown: each value as text, a repeated
+// field as an array of every value sent.
+func shownForm(redacted any) any {
+	return shownFields(redacted, func(x any) any { return scalar(x) }, true)
+}
+
+// shownParts is redacted multipart fields as shown: objects as they are,
+// other values as text.
+func shownParts(redacted any) any {
+	return shownFields(redacted, func(x any) any {
+		if _, ok := x.(*Object); ok {
+			return x
+		}
+		return scalar(x)
+	}, false)
+}
+
+func shownFields(redacted any, show func(any) any, unwrap bool) any {
+	o, ok := redacted.(*Object)
+	if !ok {
+		return redacted
+	}
+	out := NewObject()
+	for _, k := range o.keys {
+		list, ok := o.vals[k].([]any)
+		if !ok {
+			out.Set(k, show(o.vals[k]))
+			continue
+		}
+		items := make([]any, len(list))
+		for i, x := range list {
+			items[i] = show(x)
+		}
+		if unwrap && len(items) == 1 {
+			out.Set(k, items[0])
+		} else {
+			out.Set(k, items)
+		}
+	}
+	return out
+}
+
 func binaryDisplay(n int, media string) string {
 	if media == "" {
 		return fmt.Sprintf("<%d bytes>", n)
@@ -500,21 +569,11 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 			return encodedBody{}, err
 		}
 		parts := make([]string, len(pairs))
-		// The shown body holds every value sent: a repeated key is an array.
-		raw := NewObject()
 		for i, p := range pairs {
 			parts[i] = encodeFormComponent(p.k) + "=" + encodeFormComponent(p.v)
-			switch known := raw.vals[p.k].(type) {
-			case nil:
-				raw.Set(p.k, p.v)
-			case []any:
-				raw.Set(p.k, append(known, p.v))
-			default:
-				raw.Set(p.k, []any{known, p.v})
-			}
 		}
 		text := strings.Join(parts, "&")
-		return encodedBody{payload: payload{bytes: []byte(text)}, contentType: media, display: redact(raw), hashed: []byte(text), hasHash: true}, nil
+		return encodedBody{payload: payload{bytes: []byte(text)}, contentType: media, display: shownForm(redact(sentForm(v))), hashed: []byte(text), hasHash: true}, nil
 	case EncodeMultipart:
 		o, ok := v.(*Object)
 		if !ok {
@@ -582,10 +641,10 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 						text = JSONText(x)
 					}
 					parts = append(parts, multipartPart{name: k, kind: partJSON, text: text, contentType: declared, headers: headers})
-					shown = append(shown, scalar(x))
+					shown = append(shown, x)
 				} else {
 					parts = append(parts, multipartPart{name: k, kind: partText, text: scalar(x), headers: headers})
-					shown = append(shown, scalar(x))
+					shown = append(shown, x)
 				}
 			}
 			if isArray {
@@ -596,7 +655,7 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 				display.Set(k, nil)
 			}
 		}
-		return encodedBody{payload: payload{multipart: parts, isParts: true}, display: redact(display), hashed: []byte(CanonicalJSON(v)), hasHash: true}, nil
+		return encodedBody{payload: payload{multipart: parts, isParts: true}, display: shownParts(redact(display)), hashed: []byte(CanonicalJSON(v)), hasHash: true}, nil
 	case EncodeBytes:
 		var data []byte
 		if text, ok := v.(string); ok {

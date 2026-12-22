@@ -188,7 +188,7 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
                 }
                 Open o;
                 try {
-                    o = openStream(null);
+                    o = openStream(null, null);
                 } catch (TungstenException e) {
                     return fail(e);
                 }
@@ -279,7 +279,7 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
             }
             Open fresh;
             try {
-                fresh = reconnect(o);
+                fresh = reconnect(o, why);
             } catch (TungstenException e) {
                 if (cancelled) {
                     close();
@@ -317,11 +317,15 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
         return o;
     }
 
-    private Open openStream(String resumeFrom) {
-        return Deadline.within(deadline, () -> openStreamWithin(resumeFrom));
+    /**
+     * Prepares and sends the stream request. {@code cut} is how the stream of a mutation ended when
+     * this reconnects it; it is thrown when the reconnect is never sent.
+     */
+    private Open openStream(String resumeFrom, TungstenException cut) {
+        return Deadline.within(deadline, () -> openStreamWithin(resumeFrom, cut));
     }
 
-    private Open openStreamWithin(String resumeFrom) {
+    private Open openStreamWithin(String resumeFrom, TungstenException cut) {
         String accept = "";
         for (Map.Entry<String, String> e : core.headers.entrySet()) {
             if (e.getKey().equalsIgnoreCase("accept")) {
@@ -348,7 +352,13 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
         } catch (IllegalArgumentException e) {
             normalized = args;
         }
-        ClientCore.Prepared p = core.prepare(op, withFlag(normalized), streamOpts, ClientCore.Purpose.CALL, null, null);
+        ClientCore.Prepared p;
+        try {
+            p = core.prepare(op, withFlag(normalized), streamOpts, ClientCore.Purpose.CALL, null, null);
+        } catch (TungstenException e) {
+            throw cut != null ? cut : e;
+        }
+        p.lost = cut;
         ClientCore.Sent result = core.sendWith(p, streamOpts, true);
         if (result.stream() == null) {
             Result.Ok<Object> response = result.response();
@@ -388,7 +398,9 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
      * Waits as the server asked (capped, shortened by up to 25 % at random), then sends the
      * request again with Last-Event-ID.
      */
-    private Open reconnect(Open old) {
+    private Open reconnect(Open old, Dropped why) {
+        // The server accepted the mutation, so a reconnect that is never sent leaves its outcome unknown.
+        TungstenException cut = op.isMutation() ? interrupted(old, why) : null;
         old.body.close();
         double ceiling = old.lastRetry != null ? old.lastRetry : DEFAULT_RECONNECT_MS;
         ceiling = Math.min(ceiling, core.reconnectMax.toMillis());
@@ -398,7 +410,7 @@ public final class EventStream<T> implements Iterator<Result<StreamEvent<T>>>, I
             wait = Math.max(0, Math.min(wait, (deadline - System.nanoTime()) / 1e6));
         }
         ClientCore.sleep(wait);
-        Open fresh = openStream(old.lastId);
+        Open fresh = openStream(old.lastId, cut);
         fresh.count = old.count;
         fresh.reconnects = old.reconnects + 1;
         fresh.lastId = old.lastId;

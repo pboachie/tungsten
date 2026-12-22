@@ -405,6 +405,52 @@ final class Serialize {
         return out;
     }
 
+    /** The form fields that are sent, still structured, so that redaction reaches values inside objects and arrays. */
+    private static JsonObject sentForm(JsonObject o) {
+        JsonObject fields = new JsonObject();
+        for (String k : o.keys()) {
+            Object item = o.get(k);
+            if (item instanceof List<?> list) {
+                List<Object> kept = new ArrayList<>(list);
+                kept.removeIf(java.util.Objects::isNull);
+                item = kept.isEmpty() ? null : kept;
+            }
+            if (item != null) {
+                fields.set(k, item);
+            }
+        }
+        return fields;
+    }
+
+    /** Redacted form fields as shown: each value as text, a repeated key as an array of every value sent. */
+    private static Object shownForm(Object redacted) {
+        return shownFields(redacted, Serialize::scalar, true);
+    }
+
+    /** Redacted multipart fields as shown: objects as they are, other values as text. */
+    private static Object shownParts(Object redacted) {
+        return shownFields(redacted, x -> x instanceof JsonObject ? x : scalar(x), false);
+    }
+
+    private static Object shownFields(Object redacted, UnaryOperator<Object> show, boolean unwrap) {
+        if (!(redacted instanceof JsonObject o)) {
+            return redacted;
+        }
+        JsonObject out = new JsonObject();
+        for (String k : o.keys()) {
+            if (o.get(k) instanceof List<?> list) {
+                List<Object> items = new ArrayList<>();
+                for (Object x : list) {
+                    items.add(show.apply(x));
+                }
+                out.set(k, unwrap && items.size() == 1 ? items.get(0) : items);
+            } else {
+                out.set(k, show.apply(o.get(k)));
+            }
+        }
+        return out;
+    }
+
     static String binaryDisplay(int n, String media) {
         return media == null || media.isEmpty() ? "<" + n + " bytes>" : "<" + n + " bytes of " + media + ">";
     }
@@ -420,21 +466,11 @@ final class Serialize {
             case "form": {
                 List<Pair> pairs = formPairs(v);
                 List<String> parts = new ArrayList<>();
-                JsonObject raw = new JsonObject();
                 for (Pair p : pairs) {
                     parts.add(Text.encodeFormComponent(p.k) + "=" + Text.encodeFormComponent(p.v));
-                    // A repeated key is shown as an array of every value sent.
-                    Object seen = raw.get(p.k);
-                    if (seen instanceof List<?> list) {
-                        List<Object> all = new ArrayList<>(list);
-                        all.add(p.v);
-                        raw.set(p.k, all);
-                    } else {
-                        raw.set(p.k, seen == null ? p.v : List.of(seen, p.v));
-                    }
                 }
                 byte[] text = Text.utf8(String.join("&", parts));
-                return new Encoded(Payload.of(text), media, redact.apply(raw), text);
+                return new Encoded(Payload.of(text), media, shownForm(redact.apply(sentForm((JsonObject) v))), text);
             }
             case "multipart": {
                 if (!(v instanceof JsonObject)) {
@@ -482,10 +518,10 @@ final class Serialize {
                         } else if (declared != null) {
                             parts.add(new Part(k, "typed", declaredJson ? Json.write(x) : scalar(x), null, null,
                                     declared, headers));
-                            shown.add(scalar(x));
+                            shown.add(x);
                         } else {
                             parts.add(new Part(k, "text", scalar(x), null, null, null, headers));
-                            shown.add(scalar(x));
+                            shown.add(x);
                         }
                     }
                     if (isArray) {
@@ -494,7 +530,7 @@ final class Serialize {
                         display.set(k, shown.isEmpty() ? null : shown.get(0));
                     }
                 }
-                return new Encoded(new Payload(false, null, parts), null, redact.apply(display),
+                return new Encoded(new Payload(false, null, parts), null, shownParts(redact.apply(display)),
                         Text.utf8(Json.canonical(v)));
             }
             case "bytes": {

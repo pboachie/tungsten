@@ -243,7 +243,7 @@ module Tungsten
             end
             return fail_with(@core.send(:interrupted, @op, o, why))
           end
-          fresh = @core.send(:reconnect, @op, @args, @opts, o)
+          fresh = @core.send(:reconnect, @op, @args, @opts, o, why)
           if cancelled?
             fresh.body.close if fresh.is_a?(Open)
             close
@@ -308,7 +308,10 @@ module Tungsten
         out
       end
 
-      def open_stream(op, args, opts, resume_from)
+      # Prepare and send a stream request. `cut` is how the stream of a
+      # mutation ended when this reconnects it; it is returned when the
+      # reconnect is never sent.
+      def open_stream(op, args, opts, resume_from, cut = nil)
         headers = {}
         accept = ""
         [[false, @headers], [true, (opts.headers || {}).to_h.transform_keys(&:to_s)]].each do |own, layer|
@@ -333,8 +336,9 @@ module Tungsten
             args
           end
         p = prepare(op, with_stream_flag(op, converted), stream_opts, :call, nil, nil)
-        return p if p.is_a?(Err)
+        return cut || p if p.is_a?(Err)
 
+        p.lost = cut
         result = send_with(p, stream_opts, true)
         return result if result.is_a?(Err)
 
@@ -366,11 +370,14 @@ module Tungsten
 
       # Wait as the server asked (capped, shortened by up to 25 % at random),
       # then send the request again with Last-Event-ID.
-      def reconnect(op, args, opts, old)
+      def reconnect(op, args, opts, old, why)
+        # The server accepted the mutation, so a reconnect that is never sent
+        # leaves its outcome unknown.
+        cut = interrupted(op, old, why) if op.mutation?
         old.body.close
         ceiling = [old.last_retry || DEFAULT_RECONNECT_MS, @reconnect_max_ms].min.to_f
         sleep([ceiling - (random * 0.25 * ceiling), 0].max / 1000.0)
-        fresh = open_stream(op, args, opts, old.last_id)
+        fresh = open_stream(op, args, opts, old.last_id, cut)
         return fresh if fresh.is_a?(Err)
 
         fresh.delivered_count = old.delivered_count
