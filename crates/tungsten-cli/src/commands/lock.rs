@@ -342,14 +342,25 @@ pub(crate) fn run(args: &LockArgs, env: &crate::CliEnv) -> Report {
         }
     }
     let existing = read_lock(&lock_path);
+    let mut outputs_dropped = false;
     let (state, drift) = match &existing {
         Existing::Missing => (LockState::Missing, vec![]),
         Existing::Corrupt => (LockState::Corrupt, vec![]),
         Existing::Valid(locked) => {
-            let drift = compare(locked, &recipe);
+            let mut drift = compare(locked, &recipe);
             if drift.is_empty() {
                 (LockState::Current, drift)
             } else {
+                // Accepting this recipe drops the recorded outputs.
+                if !args.check && !args.outputs && !locked.outputs.is_empty() {
+                    outputs_dropped = true;
+                    drift.extend(locked.outputs.iter().map(|output| LockDrift {
+                        kind: DriftKind::Output,
+                        subject: output.target.clone(),
+                        change: DriftChange::Removed,
+                    }));
+                    drift.sort();
+                }
                 (LockState::Stale, drift)
             }
         }
@@ -389,6 +400,17 @@ pub(crate) fn run(args: &LockArgs, env: &crate::CliEnv) -> Report {
         }
     }
     report.human = human(&shown, state, written, &recipe, &drift, args.check);
+    if outputs_dropped {
+        let _ = writeln!(
+            report.human,
+            "warning: {} the output identities the lock recorded; use `tungsten lock --outputs --update` to record them again",
+            if written {
+                "dropped"
+            } else {
+                "`--update` alone would drop"
+            }
+        );
+    }
     report.result = Some(CommandResult::Lock(Box::new(LockResult {
         lock_file: shown,
         state,
@@ -439,6 +461,25 @@ pub(crate) fn output_identities(
     } else {
         Err(failures)
     }
+}
+
+/// `recipe`, with the output identities recorded again when the valid lock at
+/// `lock_path`, which it is about to replace, recorded them. Only
+/// `lock --outputs` may add or, by leaving it out, drop that guarantee.
+pub(crate) fn keep_outputs(
+    mut recipe: GenerationRecipe,
+    lock_path: &Path,
+    manifest: &Path,
+    compiled: &Compiled,
+    env: &crate::CliEnv,
+) -> Result<GenerationRecipe, Vec<tungsten_core::Diagnostic>> {
+    if let Existing::Valid(locked) = read_lock(lock_path)
+        && !locked.outputs.is_empty()
+    {
+        recipe.outputs = output_identities(manifest, compiled, env)?;
+        recipe.recipe_digest = digest_of(&recipe);
+    }
+    Ok(recipe)
 }
 
 fn output_digest(files: &tungsten_emit::FileSet) -> String {

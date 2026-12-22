@@ -47,7 +47,7 @@ pub(crate) fn resolve(path: &Path) -> Result<Input, Diagnostic> {
     }
 }
 
-fn is_manifest_name(path: &Path) -> bool {
+pub(crate) fn is_manifest_name(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy())

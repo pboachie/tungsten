@@ -158,7 +158,7 @@ fn dispatch_with_inputs(
         } => upgrade::rehearse(args, env),
         Command::Upgrade {
             command: UpgradeCommand::Apply(args),
-        } => upgrade_apply::run(args),
+        } => upgrade_apply::run(args, env),
         Command::Lsp(_) => lsp::refuse(),
     }
 }

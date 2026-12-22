@@ -56,6 +56,15 @@ pub(crate) fn parse_reference(reference: &str) -> Result<Reference, String> {
     Ok(Reference::File { path, pointer })
 }
 
+/// The JSON Pointer a `$ref` names within its own document, percent-decoded;
+/// `None` for a reference to another document or an invalid one.
+pub fn local_pointer(reference: &str) -> Option<String> {
+    match parse_reference(reference) {
+        Ok(Reference::Local { pointer }) => Some(pointer),
+        _ => None,
+    }
+}
+
 /// The URI scheme of `location`, if it has one. Single letters are Windows
 /// drive letters, not schemes.
 fn scheme(location: &str) -> Option<&str> {
