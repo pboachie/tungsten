@@ -130,6 +130,11 @@ pub struct TelemetryEvent {
     pub reason: Option<TelemetryQueueReason>,
     /// Attempts sent, on `operation.end`.
     pub attempts: Option<u32>,
+    /// Decoded body bytes read of the answer a `call` operation's result
+    /// describes (the one of `http_status`), on its `operation.end`, also when
+    /// that body was refused or cut off; `None` when the result has no answer
+    /// and for every other entry (a stream's or download's body is not buffered).
+    pub response_bytes: Option<u64>,
 }
 
 /// Receives telemetry events. It is called synchronously on the request
@@ -286,6 +291,7 @@ impl Telemetry {
             mutation,
             start: Instant::now(),
             attempts: AtomicU64::new(0),
+            response_bytes: Mutex::new(None),
             ended: std::sync::atomic::AtomicBool::new(false),
         });
         span.emit(TelemetryEventName::OperationStart, Fields::default());
@@ -310,6 +316,7 @@ pub(crate) struct Fields {
     pub http_status: Option<u16>,
     pub reason: Option<TelemetryQueueReason>,
     pub attempts: Option<u32>,
+    pub response_bytes: Option<u64>,
 }
 
 /// The events of one logical operation.
@@ -322,6 +329,8 @@ pub(crate) struct Span {
     mutation: bool,
     start: Instant,
     attempts: AtomicU64,
+    /// Body bytes read of the latest answer; `None` without one.
+    response_bytes: Mutex<Option<u64>>,
     ended: std::sync::atomic::AtomicBool,
 }
 
@@ -343,6 +352,7 @@ impl Span {
             http_status: fields.http_status,
             reason: fields.reason,
             attempts: fields.attempts,
+            response_bytes: fields.response_bytes,
         });
     }
 
@@ -351,9 +361,15 @@ impl Span {
         u32::try_from(self.attempts.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
     }
 
+    /// The body bytes read of the answer to report on `operation.end`.
+    pub(crate) fn read(&self, bytes: Option<u64>) {
+        *crate::idempotency::lock(&self.response_bytes) = bytes;
+    }
+
     /// The number of the attempt about to be sent, counted across the whole
     /// operation (an OAuth re-send after a rejected token continues it).
     pub(crate) fn next_attempt(&self) -> u32 {
+        self.read(None);
         u32::try_from(self.attempts.fetch_add(1, Ordering::Relaxed) + 1).unwrap_or(u32::MAX)
     }
 
@@ -454,6 +470,10 @@ impl Span {
                 category: category_of(error, outcome),
                 http_status: status_of(status),
                 attempts: Some(self.attempt()),
+                // A result without a status describes no answer, though an
+                // earlier attempt may have read one.
+                response_bytes: crate::idempotency::lock(&self.response_bytes)
+                    .filter(|_| self.entry == TelemetryEntry::Call && status.is_some()),
                 ..Fields::default()
             },
         );

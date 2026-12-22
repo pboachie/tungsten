@@ -56,9 +56,11 @@ impl<'a> Ctx<'a> {
             pretty: host.stdout_tty,
             out_style: Style {
                 on: color_ok && host.stdout_tty,
+                terminal: host.stdout_tty,
             },
             err_style: Style {
                 on: color_ok && host.stderr_tty,
+                terminal: host.stderr_tty,
             },
             dotted: Vec::new(),
             stdin_tty: host.stdin_tty,
@@ -72,8 +74,8 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn disable_color(&mut self) {
-        self.out_style = Style { on: false };
-        self.err_style = Style { on: false };
+        self.out_style.on = false;
+        self.err_style.on = false;
     }
 
     /// A line on standard output. A closed pipe is not an error of the

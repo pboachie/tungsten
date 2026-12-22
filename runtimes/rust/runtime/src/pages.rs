@@ -143,8 +143,10 @@ impl Pages {
             span,
             crate::verify::with_deadline_at(
                 self.deadline,
-                self.core
-                    .page_step(&self.op, &mut self.state, &self.opts, None),
+                Box::pin(
+                    self.core
+                        .page_step(&self.op, &mut self.state, &self.opts, None),
+                ),
             ),
         )
         .await;

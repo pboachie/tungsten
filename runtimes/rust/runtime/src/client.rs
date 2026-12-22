@@ -270,6 +270,11 @@ impl ClientCore {
         }
     }
 
+    // The public entry points box their work: these futures are tens of
+    // kilobytes, and a debug build copies one into the caller's stack frame
+    // for every inline `.await`, which overflowed a 2 MiB worker or test
+    // thread after about a dozen calls in one function.
+
     /// Validate, authenticate, apply idempotency and confirmation rules,
     /// send with retries, classify the response. `args` is the arguments
     /// object (a JSON object keyed by argument name).
@@ -280,7 +285,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.call_with(op, &args, opts, None, None),
+                Box::pin(self.call_with(op, &args, opts, None, None)),
             ),
         )
         .await
@@ -351,7 +356,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.call_with_tracked(
+                Box::pin(self.call_with_tracked(
                     op,
                     &args,
                     opts,
@@ -362,7 +367,7 @@ impl ClientCore {
                         None,
                         (!verifies).then_some(&mut sink as &mut dyn crate::dispatch::BodySink),
                     ),
-                ),
+                )),
             ),
         )
         .await;
@@ -398,7 +403,11 @@ impl ClientCore {
         self.traced(
             op,
             crate::TelemetryEntry::Preview,
-            crate::verify::with_call_deadline(self, opts, self.preview_inner(op, &args, opts)),
+            crate::verify::with_call_deadline(
+                self,
+                opts,
+                Box::pin(self.preview_inner(op, &args, opts)),
+            ),
         )
         .await
     }
@@ -449,7 +458,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.poll_with(op, &args, &spec, opts, None),
+                Box::pin(self.poll_with(op, &args, &spec, opts, None)),
             ),
         )
         .await
@@ -470,7 +479,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.run_macro_inner(macro_, &input, opts),
+                Box::pin(self.run_macro_inner(macro_, &input, opts)),
             ),
         )
         .await
@@ -514,7 +523,7 @@ impl ClientCore {
             crate::verify::with_call_deadline(
                 self,
                 opts,
-                self.preview_macro_inner(macro_, &input, opts),
+                Box::pin(self.preview_macro_inner(macro_, &input, opts)),
             ),
         )
         .await

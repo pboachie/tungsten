@@ -112,7 +112,9 @@ are ignored). A payload whose arrays and objects nest more than 100 levels deep
 (`webhooks::MAX_WEBHOOK_JSON_DEPTH`) is rejected as `payload_invalid`, as is one with a `\u` escape that is a lone
 surrogate or a number outside the double range. `max_body_bytes` must be at most 2^53 - 1, as in the other
 runtimes. Replay tracking is the
-application's `claim` hook; the runtime keeps no delivery state. Unreleased 0.2.0 only.
+application's `claim` hook; the runtime keeps no delivery state. Its key is the event's
+string `id`, or `<t>.<sha256(body) hex>` without one, whichever rotated secret
+matched. Unreleased 0.2.0 only.
 
 This section describes the 0.1.3 runtime. Its ordinary
 response-byte cap is an addition after the `v0.1.2` runtime.
@@ -152,11 +154,11 @@ effect. The connection and its scheduler capacity are held until the body ends, 
 is closed or the `Download` is dropped. A download is never retried once its answer
 arrived and never resumed. `Download::save_to(path, overwrite)` writes a download to
 a file the caller chose: an exclusively created `<name>.<random>.part` file next to
-`path` replaces it only after the whole body arrived (blocking file I/O); on failure
-the partial file is removed and `path` is untouched. An existing `path` fails before
+`path` replaces it only after the whole body arrived (blocking file I/O); on failure,
+or when the future is dropped, the partial file is removed and `path` is untouched. An existing `path` fails before
 any byte is read (`DESTINATION_EXISTS`) unless `overwrite` is set. `Download::filename` is the `Content-Disposition` name
-reduced to a base name without directory parts or control characters; it never chooses a
-destination.
+reduced to a base name without directory parts or control characters, with `:` replaced by `_`; it never
+chooses a destination.
 
 File idempotency leases read their owner host from `/proc/sys/kernel/hostname`.
 That host field is empty off Linux; it is diagnostic information, not a
