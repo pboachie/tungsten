@@ -75,8 +75,8 @@ export interface TelemetryEvent {
   /** Attempts sent, on `operation.end`. */
   attempts: number | null;
   /** Decoded body bytes read for a `call` operation's final answer, on
-   * `operation.end`; null for streams and downloads, and when there was no
-   * answer or its body was not read to the end. */
+   * `operation.end`, also when that body was refused or cut off; null for
+   * streams and downloads, and when there was no answer. */
   response_bytes: number | null;
 }
 

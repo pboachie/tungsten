@@ -105,7 +105,7 @@ import {
 } from "./util.js";
 import { RUNTIME_VERSION } from "./version.js";
 
-type Failure = { ok: false; error: Diagnostic; partial?: unknown };
+type Failure = { ok: false; error: Diagnostic; partial?: unknown; applied?: string[] };
 type Step<T> = { ok: true; value: T } | Failure;
 
 const METHODS: ReadonlySet<string> = new Set(["GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE", "QUERY"]);
@@ -1851,7 +1851,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         const incomplete = sending === null ? null : uploadFailure(op, callCtx, sending, mutation);
         unsent = incomplete !== null ? incomplete.error.category !== "OUTCOME_UNKNOWN" : outcome.kind === "not_sent" || (outcome.kind === "aborted" && !outcome.sent);
         if (outcome.kind === "response" && outcome.status === 401) this.#dropRejectedTokens(prepared);
-        if (outcome.kind === "response") bytes = outcome.body?.byteLength;
+        if (outcome.kind === "response") bytes = outcome.stream === undefined ? outcome.received : undefined;
         result = incomplete ?? await this.#classify<T>(callCtx, prepared, outcome, ctx, timeoutMs, unreplayed);
         if (permit !== null) {
           if (!result.ok && result.error.category === "RATE_LIMITED") permit.settle(result.error.retry_after_ms);
@@ -2677,7 +2677,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     // Ids delivered so far, to skip the replay of a server that ignores Last-Event-ID.
     const delivered = new Set<string>();
     let replaying = false;
-    const interrupted = (kind: "timeout" | "aborted" | "lost" | "idle"): StreamItem<T> => {
+    const interrupted = (kind: "timeout" | "aborted" | "lost" | "idle"): Failure => {
       const callCtx: CallContext = {
         api: this.api,
         op,
@@ -2843,9 +2843,12 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
           return;
         }
         if (resumeId !== null) prep.headers.set("Last-Event-ID", resumeId);
+        // A reconnect that is never sent says nothing about the mutation: the server accepted it.
+        const cut = interrupted(drop === "idle" ? "idle" : "lost");
+        if (mutation) prep.unknown = cut;
         const again = await this.#send<unknown>(prep, streamOpts, true, idleMs);
         if (!again.ok) {
-          yield fail(again.error);
+          yield again === cut && opts.signal?.aborted === true ? interrupted("aborted") : fail(again.error);
           return;
         }
         meta = again.meta;
@@ -2962,6 +2965,8 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
       }, budget);
     });
     let last: Result<T> | undefined;
+    // An observation of a polled mutation that succeeded was applied, whatever ends the poll.
+    const stopped = (failure: Failure): Failure => (isMutation(op) && last?.ok === true ? { ...failure, applied: [op.id] } : failure);
     try {
       for (;;) {
         const once: StepOptions = { ...opts, signal: controller.signal, verify: false,
@@ -2970,7 +2975,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         const result = await Promise.race([call, expired]);
         if (!result.ok) {
           if (budget > 0 && performance.now() - started >= budget && last?.ok && !isMutation(op)) return { ...last, timedOut: true };
-          return result;
+          return stopped(result);
         }
         last = result;
         const elapsed = performance.now() - started;
@@ -2978,9 +2983,9 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         if (evaluatePredicate(until, result.value)) return { ...result, timedOut: false };
         if (budget === 0 || elapsed + interval > budget) return { ...result, timedOut: true };
         if (!(await sleep(interval, controller.signal))) {
-          if (opts.signal?.aborted) return fail(diagnostic(op.id, "TRANSPORT_FAILED", {
+          if (opts.signal?.aborted) return stopped(fail(diagnostic(op.id, "TRANSPORT_FAILED", {
             retryable: "never", remediation: "The caller cancelled the poll between observations.",
-          }));
+          })));
           return { ...result, timedOut: true };
         }
         if (budget > 0 && performance.now() - started >= budget) return { ...result, timedOut: true };
@@ -3210,18 +3215,21 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     const produced: Record<string, unknown> = {};
     /** Completed mutating steps that a rerun of the macro would apply again. */
     const unprotected: string[] = [];
+    /** Completed mutating steps, whether or not a rerun would apply them again. */
+    const applied: string[] = [];
+    const stopped = (failure: Failure): Failure => (applied.length > 0 ? { ...failure, applied: [...applied] } : failure);
     let keyUsed = false;
     let meta: ResponseMeta = { status: 0, headers: {}, requestId: null, attempts: 0 };
     for (const [index, { step, op }] of steps.entries()) {
       const args = this.#stepArgs(macro, step, op, scope as Scope);
       if (!isRecord(args)) {
-        return fail(
+        return stopped(fail(
           diagnostic(name, "VALIDATION_FAILED", {
             failed_parameter: "input",
             expected: "an object",
             remediation: `Step ${index + 1} of ${name} does not evaluate to an argument object.`,
           }),
-        );
+        ));
       }
       const usesKey = op.agent?.idempotency?.policy === "caller_owned" || op.agent?.idempotency?.policy === "auto";
       const { confirm: _confirm, ...rest } = opts;
@@ -3244,7 +3252,10 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         if (result.ok) {
           value = result.timedOut === true ? null : result.value;
           meta = result.meta;
-        } else failure = result.error;
+        } else {
+          failure = result.error;
+          if (result.applied !== undefined) applied.push(...result.applied);
+        }
       } else if (step.kind === "paginate") {
         const items: unknown[] = [];
         const limit = Math.floor(bounded(step.max_pages, MACRO_PAGE_LIMIT, 1, 10_000));
@@ -3252,6 +3263,7 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         for await (const page of this.#pages<unknown>(op, args, stepOpts)) {
           if (!page.ok) {
             failure = page.error;
+            if (pages > 0 && isMutation(op)) applied.push(op.id);
             break;
           }
           items.push(...page.value.items);
@@ -3291,14 +3303,17 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
         // The envelope names what was called (the macro); the remediation
         // names the step that failed.
         const error: Diagnostic = { ...failure, operation: name, remediation, retryable, next_action: nextAction };
-        return kept.length > 0 ? { ok: false, error, partial: { ...produced } } : fail(error);
+        return stopped(kept.length > 0 ? { ok: false, error, partial: { ...produced } } : fail(error));
       }
       completed.push(op.id);
       if (typeof step.as === "string" && step.as !== "") {
         scope[step.as] = value;
         produced[step.as] = value;
       }
-      if (isMutation(op) && !this.#rerunProtected(op, stepOpts)) unprotected.push(op.id);
+      if (isMutation(op)) {
+        applied.push(op.id);
+        if (!this.#rerunProtected(op, stepOpts)) unprotected.push(op.id);
+      }
     }
     return { ok: true, value: evaluateExpr(macro.output, scope as Scope) as T, meta };
   }

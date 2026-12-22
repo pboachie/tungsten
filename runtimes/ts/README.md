@@ -315,8 +315,9 @@ operations too (`entry` `preview`, `pages`, `poll`): one `pages` or `poll`
 operation covers every request it made, with attempts numbered across it,
 and a page iteration the caller stops before its end is reported as
 `cancelled`. Only a `call` operation's end carries the final `http_status`
-and `response_bytes`, the decoded body bytes read for that answer (null for
-streams, downloads and calls without a response).
+and `response_bytes`, the decoded body bytes read for that answer, also when it
+was refused or cut off (null for streams, downloads and calls without a
+response).
 `stream()` is one `stream` operation covering its connection and every
 reconnect, with attempts numbered across them; it ends with the stream: `ok`
 at its end, `error` with its final failure item, `cancelled` when the caller

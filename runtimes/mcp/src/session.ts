@@ -63,7 +63,8 @@ export interface SandboxConfig {
 
 type Outcome =
   | { ok: true; value: unknown; verification?: unknown }
-  | { ok: false; error: Diagnostic; partial?: unknown };
+  /** `applied`: the operations that took effect before the failure. */
+  | { ok: false; error: Diagnostic; partial?: unknown; applied?: string[] };
 
 /** A tool call with its SDK arguments and options separated. */
 interface Prepared {
@@ -132,6 +133,49 @@ const DEFAULT_MAX_STREAM_BYTES = 4 * 1024 * 1024;
 /** Default `ServerOptions.maxStreamMs`: the wall-clock time a streamed call
  * may take to collect its events (60 s), whatever the idle timeout. */
 const DEFAULT_MAX_STREAM_MS = 60000;
+
+/** What replaces a value left out of a cancelled call's report. */
+const REPORT_REDACTED = "<redacted>";
+/** The API's own message, as the runtime quotes it in a remediation. */
+const SERVER_MESSAGE = / Server message: "(?:[^"\\]|\\.)*"/g;
+/** Names that very likely hold a secret (as in the TypeScript runtime). */
+const SENSITIVE_NAME = /(secret|password|passwd|passphrase|token|api[-_]?key|private[-_]?key|credential|authorization|cookie|session)/i;
+
+/** Collect the texts in a JSON-like value that a report must not repeat: those
+ * under a sensitive name, and unless `secretsOnly` every other one that is not
+ * a short plain word (which would only garble the report). */
+function collectTexts(value: unknown, sensitive: (name: string) => boolean, secretsOnly: boolean, out: Set<string>): void {
+  const walk = (v: unknown, secret: boolean, depth: number): void => {
+    if (depth > 64) return;
+    if (typeof v === "string" || typeof v === "number") {
+      const text = String(v);
+      if (text.length < 4 || (!secret && (secretsOnly || /^[A-Za-z]{1,7}$/.test(text)))) return;
+      out.add(text);
+      out.add(JSON.stringify(text).slice(1, -1));
+    } else if (Array.isArray(v)) {
+      for (const item of v) walk(item, secret, depth + 1);
+    } else if (isRecord(v)) {
+      for (const [name, item] of Object.entries(v)) walk(item, secret || sensitive(name), depth + 1);
+    }
+  };
+  walk(value, false, 0);
+}
+
+/** Whether a mutation with this outcome took effect or may have. */
+function mayHaveApplied(outcome: Outcome): boolean {
+  if (outcome.ok || (outcome.applied !== undefined && outcome.applied.length > 0)) return true;
+  const { category, http_status: status } = outcome.error;
+  // An answer that arrived but could not be used (cut off, too large, not as described).
+  return category === "OUTCOME_UNKNOWN" || (status !== null && (category === "UNEXPECTED_RESPONSE" || (status >= 200 && status <= 299)));
+}
+
+/** The report of a cancelled call whose effect is known, without its values. */
+function appliedReport(operation: string, what: string): Diagnostic {
+  return envelope(operation, "UNEXPECTED_RESPONSE", {
+    remediation: `${what} The call was cancelled: its client got no result. Do not repeat it; check the current state first.`,
+    retryable: "never",
+  });
+}
 
 function positive(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
@@ -600,21 +644,61 @@ export class Session {
     return { op };
   }
 
+  /** Run a call. The client gets no result for a cancelled one, so a mutation
+   * that took effect, or may have, is reported to the API client's
+   * `onDiagnostic`. */
   async #execute(prepared: Prepared, signal: AbortSignal | undefined): Promise<Outcome> {
     const outcome = await this.#run(prepared, signal);
-    if (signal?.aborted && !outcome.ok && prepared.tool.safety !== "read_only") this.#reportCancelled(outcome.error);
+    if (signal?.aborted && prepared.tool.safety !== "read_only" && mayHaveApplied(outcome)) {
+      this.#report(outcome.ok ? appliedReport(prepared.tool.target, `${prepared.tool.target} took effect.`) : this.#cancelledReport(prepared, outcome));
+    }
     return outcome;
   }
 
-  /** The client gets no result for a cancelled call, so a mutation that may
-   * have taken effect is reported to the API client's `onDiagnostic`. */
-  #reportCancelled(error: Diagnostic): void {
-    if (error.category !== "OUTCOME_UNKNOWN") return;
+  #report(error: Diagnostic): void {
     try {
       this.#core?.options.onDiagnostic?.(error);
     } catch {
       // A failing observer never changes the call.
     }
+  }
+
+  /** The envelope of a cancelled call for `onDiagnostic`. It leaves out the
+   * value received and the API's own message, and redacts every value of
+   * `partial`, token, key and sensitive argument its texts still repeat. */
+  #cancelledReport(prepared: Prepared, outcome: Outcome & { ok: false }): Diagnostic {
+    const { error, partial, applied } = outcome;
+    const secret = this.#sensitiveNames(prepared.tool);
+    const hidden = new Set<string>();
+    collectTexts(partial, secret, false, hidden);
+    collectTexts({ token: [prepared.confirm, prepared.idempotencyKey] }, secret, true, hidden);
+    collectTexts(prepared.args, secret, true, hidden);
+    // Longest first: a value inside a longer one must not leave the rest of it.
+    const values = [...hidden].sort((a, b) => b.length - a.length);
+    const scrub = (text: string): string => values.reduce((out, value) => out.replaceAll(value, REPORT_REDACTED), text.replace(SERVER_MESSAGE, ""));
+    const scrubbed = (text: string | null): string | null => (text === null ? null : scrub(text));
+    const earlier = applied !== undefined && applied.length > 0 ? ` Already applied: ${applied.join(", ")}.` : "";
+    const kept = partial === undefined ? "" : " and this report leaves out the values already produced (partial)";
+    return {
+      ...error,
+      code: scrubbed(error.code),
+      failed_parameter: scrubbed(error.failed_parameter),
+      received_value: null,
+      expected: scrubbed(error.expected),
+      remediation: `${scrub(error.remediation)}${earlier} The call was cancelled: its client got no result${kept}.`,
+      next_action: scrubbed(error.next_action),
+      request_id: scrubbed(error.request_id),
+    };
+  }
+
+  /** Whether a field name holds a secret in the arguments or results of `tool`. */
+  #sensitiveNames(tool: CatalogTool): (name: string) => boolean {
+    const target = this.#resolve(tool);
+    const ops = "op" in target ? [target.op] : "macro" in target ? target.macro.steps.map((step) => this.#core?.operation(step.operation)) : [];
+    const paths = [...tool.sensitiveResponseFields, ...ops.flatMap((op) => [...(op?.agent.sensitiveResponseFields ?? []), ...(op?.agent.sensitiveRequestFields ?? [])])];
+    const names = new Set(paths.map((path) => path.split(".").at(-1)));
+    for (const op of ops) for (const param of op?.params ?? []) if (param.sensitive === true) names.add(param.name);
+    return (name) => names.has(name) || SENSITIVE_NAME.test(name);
   }
 
   async #run(prepared: Prepared, signal: AbortSignal | undefined): Promise<Outcome> {
@@ -634,7 +718,12 @@ export class Session {
       result = await core.call<unknown>(target.op, args, opts);
     }
     if (result.ok) return result.verification === undefined ? { ok: true, value: result.value } : { ok: true, value: result.value, verification: result.verification };
-    return result.partial === undefined ? { ok: false, error: result.error } : { ok: false, error: result.error, partial: result.partial };
+    return {
+      ok: false,
+      error: result.error,
+      ...(result.partial === undefined ? {} : { partial: result.partial }),
+      ...(result.applied === undefined ? {} : { applied: result.applied }),
+    };
   }
 
   /** Collect the events of a stream in order: the events, or the failure
@@ -667,12 +756,17 @@ export class Session {
         remediation: `The stream was abandoned after ${events.length} ${events.length === 1 ? "event" : "events"} (${what}; ServerOptions.maxStreamBytes and maxStreamMs).${tool.safety === "read_only" ? " The events collected so far are in partial." : " The call took effect; do not repeat it. The events collected so far are in partial."}`,
       }),
       partial: { events },
+      ...(tool.safety === "read_only" ? {} : { applied: [op.id] }),
     });
     try {
       const streamOpts: CallOptions = { ...opts, signal: controller.signal };
       for await (const item of core.stream<unknown>(op, args, streamOpts)) {
         if (expired || Date.now() - started >= this.#maxStreamMs) return exceeded(`at most ${this.#maxStreamMs} ms to collect the events`);
-        if (!item.ok) return { ok: false, error: item.error, partial: { events } };
+        if (!item.ok) {
+          // Events before a definite failure (a refused reconnect) show that the call was applied.
+          const applied = tool.safety !== "read_only" && events.length > 0 && item.error.category !== "OUTCOME_UNKNOWN";
+          return { ok: false, error: item.error, partial: { events }, ...(applied ? { applied: [op.id] } : {}) };
+        }
         bytes += Buffer.byteLength(JSON.stringify(item.value) ?? "null", "utf8");
         if (bytes > this.#maxStreamBytes) return exceeded(`at most ${this.#maxStreamBytes} bytes of events`);
         events.push(item.value);
@@ -901,7 +995,7 @@ export class Session {
   // -------------------------------------------------------------- sandbox
 
   /** One client call from a script, through the same handlers as MCP calls. */
-  async #scriptCall(method: "invoke" | "preview", name: unknown, args: unknown, signal: AbortSignal | undefined): Promise<{ ok: boolean; [key: string]: unknown }> {
+  async #scriptCall(method: "invoke" | "preview", name: unknown, args: unknown, signal: AbortSignal | undefined, applied: string[]): Promise<{ ok: boolean; [key: string]: unknown }> {
     const toolName = typeof name === "string" ? name : String(name);
     const tool = this.#lookup(toolName, "name", method);
     let result: CallToolResult;
@@ -909,7 +1003,10 @@ export class Session {
     else if (method === "preview") result = await this.#preview(tool, args, signal);
     else {
       const prepared = this.#prepare(tool, args);
-      result = this.#render(tool, await this.#execute(prepared, signal), prepared);
+      const outcome = await this.#execute(prepared, signal);
+      // One that ends after the cancellation has been reported on its own.
+      if (tool.safety !== "read_only" && signal?.aborted !== true && mayHaveApplied(outcome)) applied.push(tool.name);
+      result = this.#render(tool, outcome, prepared);
     }
     const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
     return result.isError ? { ok: false, error: result.structuredContent, text } : { ok: true, value: result.structuredContent ?? null, text };
@@ -942,6 +1039,7 @@ export class Session {
   async #runScriptSlot(code: string, sandbox: SandboxConfig, signal: AbortSignal | undefined): Promise<CallToolResult> {
     // Both engines reach the API exclusively through this session's RPC
     // handlers. The sandbox itself needs no network permission or API host.
+    const applied: string[] = [];
     const outcome: SandboxOutcome = await runSandboxed({
       engine: sandbox.engine,
       deno: sandbox.deno,
@@ -950,7 +1048,7 @@ export class Session {
       memoryMb: sandbox.memoryMb,
       maxCalls: sandbox.maxCalls,
       signal,
-      call: (method, name, args) => this.#scriptCall(method, name, args, signal),
+      call: (method, name, args) => this.#scriptCall(method, name, args, signal, applied),
       refuse: () => ({
         ok: false,
         error: envelope("run_script", "VALIDATION_FAILED", {
@@ -959,6 +1057,10 @@ export class Session {
         }),
       }),
     });
+    if (signal?.aborted && applied.length > 0) {
+      const calls = [...new Set(applied)].map((name) => `${name} (${applied.filter((other) => other === name).length})`);
+      this.#report(appliedReport("run_script", `Calls of the script that took effect, or may have: ${calls.join(", ")}.`));
+    }
     // Results of calls that completed after the script ended: the script
     // never saw them, so they (and any one-time secret) are returned here.
     const lateLines = outcome.unreceived.map((late) => `${late.method} ${late.name} (${late.result.ok ? "ok" : "error"}): ${String(late.result.text ?? "")}`);

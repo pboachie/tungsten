@@ -168,6 +168,9 @@ export type Result<T> =
        * secret), so store them before acting on the error; they are never
        * repeated in the envelope. */
       partial?: unknown;
+      /** The mutating operations a failed macro had already applied before
+       * the failure, in order; absent when there were none. */
+      applied?: string[];
     };
 
 // ----------------------------------------------------------- descriptors

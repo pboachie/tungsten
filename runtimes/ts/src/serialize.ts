@@ -221,6 +221,33 @@ function formPairs(value: unknown, parameter: string): Array<[string, string]> {
   return out;
 }
 
+/** The JSON-like value whose text form fields carry: objects and arrays as
+ * their parsed JSON, so that redaction can reach inside them. */
+function structured(value: unknown): unknown {
+  const text = scalar(value);
+  return typeof value === "object" && !(value instanceof Date) && text !== "" ? (JSON.parse(text) as unknown) : text;
+}
+
+/** A form body before it is written, each field as the array of its values. */
+function formValues(value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of entries(value)) {
+    const items = (Array.isArray(v) ? v.filter(present) : [v]).map(structured);
+    if (items.length > 0) out[k] = items;
+  }
+  return out;
+}
+
+/** The rendering of {@link formValues} (redacted or not) as sent: each value
+ * as its text, a repeated field as an array in sent order. */
+function formDisplay(values: unknown): unknown {
+  if (!isRecord(values)) return values;
+  return Object.fromEntries(Object.entries(values).map(([k, v]) => {
+    const items = Array.isArray(v) ? v.map(scalar) : v;
+    return [k, Array.isArray(items) && items.length === 1 ? items[0] : items];
+  }));
+}
+
 function toBlob(value: Uint8Array | ArrayBuffer | Blob, type: string): Blob {
   if (isBlob(value)) return type !== "" && value.type !== type ? value.slice(0, value.size, type) : value;
   const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : value;
@@ -318,19 +345,14 @@ export async function encodeBody(
       };
     }
     case "form": {
-      const params = new URLSearchParams(formPairs(value, parameter));
-      const text = params.toString();
-      // A repeated field is an array in sent order, so nothing sent is hidden.
-      const raw: Record<string, unknown> = Object.create(null);
-      for (const name of new Set(params.keys())) {
-        const values = params.getAll(name);
-        raw[name] = values.length === 1 ? values[0] : values;
-      }
+      const text = new URLSearchParams(formPairs(value, parameter)).toString();
+      // Redacted before objects become text, which would hide their fields from redaction.
+      const values = formValues(value as Record<string, unknown>);
       return {
         body: text,
         contentType: mediaType,
-        display: redactDisplay(raw),
-        raw,
+        display: formDisplay(redactDisplay(values)),
+        raw: formDisplay(values),
         hashMaterial: text,
       };
     }
@@ -361,10 +383,10 @@ export async function encodeBody(
             shown.push(item);
           } else if (declared !== undefined) {
             parts.push({ name: k, value: new Blob([declaredJson ? JSON.stringify(item) : scalar(item)], { type: declared }), headers });
-            shown.push(scalar(item));
+            shown.push(structured(item));
           } else {
             parts.push({ name: k, value: scalar(item), headers });
-            shown.push(scalar(item));
+            shown.push(structured(item));
           }
         }
         display[k] = Array.isArray(v) ? shown : shown[0];
