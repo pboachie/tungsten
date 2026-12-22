@@ -473,6 +473,8 @@ class _Changes:
     subject: str
     applied: list[str] = dataclass_field(default_factory=list[str])
     unknown: Diagnostic | None = None
+    #: The answer ``unknown`` was reported in.
+    lost: Answer | None = None
 
     def report(self) -> Diagnostic | None:
         """The envelope of these changes, without response values; None
@@ -734,7 +736,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._call(op, args, resolved, None, None),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -876,7 +878,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._download(op, args, resolved),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -898,7 +900,7 @@ class Engine:
             lambda resolved: _within_deadline(
                 self._poll(op, args, until, interval_ms, budget_ms, resolved, None),
                 _deadline_of(resolved),
-                lambda sent: Answer(self._deadline_expired(op, sent)),
+                lambda sent: self._interrupted(op, sent, resolved),
             ),
             lambda answer: answer.result,
         )
@@ -933,6 +935,14 @@ class Engine:
             lambda result: result,
         )
         return result
+
+    def _interrupted(self, op: OperationDescriptor, sent: bool, opts: Mapping[str, object]) -> Answer:
+        """The answer of a call its deadline interrupted, for example during
+        the token refresh after a 401: the earlier attempt whose outcome is
+        unknown, if there is one."""
+        changes = _changes_of(opts)
+        lost = changes.lost if changes is not None else None
+        return lost or Answer(self._deadline_expired(op, sent))
 
     def _deadline_expired(self, subject: object, sent: bool) -> Err:
         """The answer of a call its deadline interrupted outside an attempt.
@@ -2330,7 +2340,7 @@ class Engine:
             if isinstance(result, Ok):
                 prepared.unknown = None
                 if mutation and changes is not None:
-                    changes.unknown = None
+                    changes.unknown = changes.lost = None
                     # Who reads a stream or download knows that it was accepted.
                     if not isinstance(result.value, Streaming):
                         changes.applied.append(op["id"])
@@ -2347,7 +2357,7 @@ class Engine:
             ):
                 prepared.unknown = final
                 if changes is not None:
-                    changes.unknown = error
+                    changes.unknown, changes.lost = error, final
             # An answer that ends the call by itself is returned as it is.
             done = prepared.unknown if prepared.unknown is not None and unprocessed else final
             if attempts > retries.max or error["category"] not in _RETRY_CATEGORIES:

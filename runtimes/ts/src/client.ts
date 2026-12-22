@@ -1069,7 +1069,9 @@ export class ClientCore implements ClientCoreApi, ClientCoreExtensions {
     if (scheme === null || current === undefined || !current.startsWith("Bearer ")) return rejected;
     const token = await this.#untilDeadline(this.#oauth.refreshAfterRejection(scheme, current.slice("Bearer ".length)), opts);
     if (token === CALLER_CANCELLED) return prepared.unknown ?? this.#callerCancelled(prepared.op);
-    if (token === DEADLINE_EXPIRED || token === null) return rejected;
+    // A refresh the call stopped waiting for says nothing about an earlier lost attempt.
+    if (token === DEADLINE_EXPIRED) return prepared.unknown ?? rejected;
+    if (token === null) return rejected;
     prepared.headers.set("Authorization", `Bearer ${token}`, true);
     prepared.secrets.add(token);
     return this.#send<T>({ ...prepared, oauth: null }, opts, stream, idleMs);
