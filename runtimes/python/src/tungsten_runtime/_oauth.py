@@ -949,7 +949,8 @@ class OAuthSession:
                 f"The OAuth2 token endpoint for {scheme} answered HTTP {outcome.status}{named}; check the code "
                 "or refresh token, client credentials and redirect URI."
             )
-            error.rejected = 400 <= outcome.status < 500
+            # A timeout, a replay risk or a rate limit says nothing about the grant.
+            error.rejected = 400 <= outcome.status < 500 and outcome.status not in (408, 425, 429)
             raise error
         access = get_path(decoded.value, "access_token")
         if not isinstance(access, str) or access == "":

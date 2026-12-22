@@ -14,7 +14,7 @@ import inspect
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Literal, cast
@@ -35,7 +35,8 @@ class TransferProgress:
 
     #: Body bytes received so far.
     bytes: int
-    #: The declared ``Content-Length``, or None when the server sent none.
+    #: The declared ``Content-Length``, or None when the server sent none or
+    #: compressed the body (it then counts other bytes than ``bytes``).
     total: int | None
 
 
@@ -130,9 +131,10 @@ def _extended_value(value: str) -> str | None:
 def disposition_filename(value: str | None) -> str | None:
     """The file name a ``Content-Disposition`` value suggests (``filename*``
     before ``filename``), reduced to a base name that cannot leave a
-    directory: the part after the last ``/`` or ``\\``, control characters
-    removed, spaces trimmed, at most 255 characters; None when nothing usable is
-    left (empty, ``.`` or ``..``)."""
+    directory: the part after the last ``/`` or ``\\``, each ``:`` replaced by
+    ``_`` (a Windows drive or alternate stream), control characters removed,
+    spaces trimmed, at most 255 characters; None when nothing usable is left
+    (empty, ``.`` or ``..``)."""
     if value is None:
         return None
     params = _header_params(value)
@@ -142,9 +144,18 @@ def disposition_filename(value: str | None) -> str | None:
         raw = params.get("filename")
     if raw is None:
         return None
-    base = re.split(r"[/\\]", raw)[-1]
+    base = re.split(r"[/\\]", raw)[-1].replace(":", "_")
     cleaned = _CONTROL.sub("", base).strip(" ")[:255].strip(" ")
     return None if cleaned in ("", ".", "..") else cleaned
+
+
+def body_length(headers: Mapping[str, str]) -> int | None:
+    """The declared length of the bytes a download delivers: None when the
+    server sent none, or compressed the body (httpx delivers it decoded)."""
+    codings = [c.strip().lower() for c in headers.get("content-encoding", "").split(",")]
+    if any(c not in ("", "identity") for c in codings):
+        return None
+    return declared_length(headers.get("content-length"))
 
 
 def _error_name(error: BaseException) -> str:
@@ -179,8 +190,9 @@ class _Transfer:
         self._start = start
         #: The answer's status, headers, request id and attempts.
         self.meta = start.meta
-        #: The declared ``Content-Length``, or None.
-        self.content_length = declared_length(start.meta.headers.get("content-length"))
+        #: The declared ``Content-Length``, or None (also for a compressed body,
+        #: whose ``Content-Length`` does not count the decoded bytes).
+        self.content_length = body_length(start.meta.headers)
         #: The ``Content-Type``, or None.
         self.content_type = start.meta.headers.get("content-type")
         #: The ``Content-Disposition`` file name reduced to a plain base name,
@@ -305,24 +317,29 @@ class Download(_Transfer):
         except OSError as error:
             return self.abandon("sink", _error_name(error))
         result: Ok[int] | Err
+        published = False
         try:
-            with handle:
-                result = self.write_to(handle.write)
+            try:
+                with handle:
+                    result = self.write_to(handle.write)
+                    if isinstance(result, Ok):
+                        handle.flush()
+                        os.fsync(handle.fileno())
+            except OSError as error:
+                result = self.abandon("sink", _error_name(error))
+            try:
+                if isinstance(result, Ok) and not overwrite and os.path.lexists(target):
+                    result = self.abandon("exists")
                 if isinstance(result, Ok):
-                    handle.flush()
-                    os.fsync(handle.fileno())
-        except OSError as error:
-            result = self.abandon("sink", _error_name(error))
-        try:
-            if isinstance(result, Ok) and not overwrite and os.path.lexists(target):
-                result = self.abandon("exists")
-            if isinstance(result, Ok):
-                os.replace(part, target)
-        except OSError as error:
-            result = self.abandon("sink", _error_name(error))
-        if isinstance(result, Err):
-            _discard_part(part)
-        return result
+                    os.replace(part, target)
+                    published = True
+            except OSError as error:
+                result = self.abandon("sink", _error_name(error))
+            return result
+        finally:
+            # Also when interrupted (KeyboardInterrupt).
+            if not published:
+                _discard_part(part)
 
     def close(self) -> None:
         """Abandon the download and release the connection. Safe to call more
@@ -416,24 +433,29 @@ class AsyncDownload(_Transfer):
         except OSError as error:
             return await self.abandon("sink", _error_name(error))
         result: Ok[int] | Err
+        published = False
         try:
-            with handle:
-                result = await self.write_to(lambda chunk: asyncio.to_thread(handle.write, chunk))
+            try:
+                with handle:
+                    result = await self.write_to(lambda chunk: asyncio.to_thread(handle.write, chunk))
+                    if isinstance(result, Ok):
+                        handle.flush()
+                        await asyncio.to_thread(os.fsync, handle.fileno())
+            except OSError as error:
+                result = await self.abandon("sink", _error_name(error))
+            try:
+                if isinstance(result, Ok) and not overwrite and os.path.lexists(target):
+                    result = await self.abandon("exists")
                 if isinstance(result, Ok):
-                    handle.flush()
-                    await asyncio.to_thread(os.fsync, handle.fileno())
-        except OSError as error:
-            result = await self.abandon("sink", _error_name(error))
-        try:
-            if isinstance(result, Ok) and not overwrite and os.path.lexists(target):
-                result = await self.abandon("exists")
-            if isinstance(result, Ok):
-                os.replace(part, target)
-        except OSError as error:
-            result = await self.abandon("sink", _error_name(error))
-        if isinstance(result, Err):
-            _discard_part(part)
-        return result
+                    os.replace(part, target)
+                    published = True
+            except OSError as error:
+                result = await self.abandon("sink", _error_name(error))
+            return result
+        finally:
+            # Also when the task is cancelled.
+            if not published:
+                _discard_part(part)
 
     async def aclose(self) -> None:
         """See ``Download.close``."""

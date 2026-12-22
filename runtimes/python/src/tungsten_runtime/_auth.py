@@ -111,7 +111,8 @@ class AuthMissing:
 class TokenError(Exception):
     """Raised by a token source; the message is shown in the AUTH_FAILED envelope."""
 
-    #: The token endpoint refused the credential it was given (HTTP 4xx).
+    #: The token endpoint refused the credential it was given (HTTP 4xx other
+    #: than 408, 425 and 429).
     rejected: bool = False
 
 

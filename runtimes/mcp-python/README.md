@@ -130,7 +130,7 @@ Security:
   warning. Legacy HTTP+SSE is not served, and there is no OAuth resource-server
   integration: use a bearer token or your own access control in front.
 - **Sessions without an id.** A request that carries no `Mcp-Session-Id`, from a
-  stateless client, gets a fresh API client. A confirmation token therefore does not outlive
+  stateless client, gets a fresh API client, closed after the request. A confirmation token therefore does not outlive
   that request, and destructive calls cannot be confirmed without a session.
 - **Search is keyword only.** The embedding (hybrid) search of the TypeScript server is not
   served; `search_tools` ranks with BM25 alone.
@@ -148,9 +148,14 @@ Security:
 - **Protocol.** It is built on the official MCP Python SDK, pinned to `mcp==2.3.0`. That
   release negotiates protocol revisions `2024-11-05` through `2026-07-28` and serves both
   the handshake and the per-request protocol eras. Python 3.12 or newer is required.
-- **Cancellation.** A client's `notifications/cancelled` cancels the call's task. When a
-  request was already in flight, its envelope (`OUTCOME_UNKNOWN` for a mutation) goes to
-  the client runtime's `on_diagnostic`, because the client gets no result.
+- **Cancellation.** A client's `notifications/cancelled` cancels the call's task, and so
+  does ending its session: a macro sends no further step and a stream is closed. The
+  client gets no result, so a mutation that took effect, or may have, is reported to the
+  client runtime's `on_diagnostic`: `OUTCOME_UNKNOWN` when no answer had arrived,
+  `UNEXPECTED_RESPONSE` when the server had accepted it (a completed macro step, or a call
+  cancelled during its verification). Reports leave out response values. When the client has
+  no `on_diagnostic`, the server logs one line with the operation's name to the
+  `tungsten_mcp` logger (standard error by default).
 
 ## Programmatic use
 

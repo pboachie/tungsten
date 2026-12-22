@@ -89,7 +89,9 @@ def open_checkpoint(key: bytes, token: str) -> dict[str, Any] | None:
         return None
     body, seal = token[len(CHECKPOINT_PREFIX) :].split(".")
     expected = b64url(hmac_sha256(key, _SEAL + body))
-    return payload if hmac.compare_digest(expected, seal) else None
+    # Bytes: comparing strings raises for a seal that is not ASCII.
+    same = hmac.compare_digest(expected.encode("ascii"), seal.encode("utf-8", "surrogatepass"))
+    return payload if same else None
 
 
 def describe_checkpoint(token: object) -> CheckpointStatus | None:

@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from typing import Any, Generic, TypeVar, cast
@@ -276,11 +276,32 @@ class EventStream(Generic[T]):
         return StreamResult(True, reconnects)
 
 
+async def _abandon(step: asyncio.Future[Any]) -> None:
+    """Cancel a read and wait for it to release its connection. The waiting
+    task may be cancelled again meanwhile (anyio does so until its scope ends);
+    awaiting the read itself would pass that on and cut its cleanup short."""
+    step.cancel()
+    while not step.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({step})
+    if not step.cancelled():
+        step.exception()  # retrieved, so asyncio does not report it
+
+
 class AsyncEventStream(Generic[T]):
     """The events of a stream, for an asynchronous client: ``async for`` over
     it, or ``await`` a helper."""
 
-    __slots__ = ("_active", "_cancel_event", "_cancelled", "_items", "_mutation", "_operation", "_stop")
+    __slots__ = (
+        "_active",
+        "_cancel_event",
+        "_cancelled",
+        "_items",
+        "_mutation",
+        "_opened",
+        "_operation",
+        "_stop",
+    )
 
     def __init__(
         self,
@@ -288,7 +309,9 @@ class AsyncEventStream(Generic[T]):
         stop: threading.Event,
         operation: str = "<stream>",
         mutation: bool = False,
+        opened: Sequence[object] = (),
     ) -> None:
+        self._opened = opened
         self._items = items
         self._operation = operation
         self._mutation = mutation
@@ -301,6 +324,12 @@ class AsyncEventStream(Generic[T]):
     def cancelled(self) -> bool:
         """Whether ``cancel`` was called."""
         return self._cancelled
+
+    @property
+    def opened(self) -> bool:
+        """Whether the server accepted the request: a mutation then took
+        effect, however the stream ends."""
+        return len(self._opened) > 0
 
     def cancel(self) -> None:
         """End the stream: a read in progress in another task is abandoned
@@ -334,9 +363,7 @@ class AsyncEventStream(Generic[T]):
                 try:
                     await asyncio.wait({step, waiter}, return_when=asyncio.FIRST_COMPLETED)
                 except BaseException:
-                    step.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await step
+                    await _abandon(step)
                     raise
                 finally:
                     waiter.cancel()
