@@ -69,6 +69,9 @@ type prepared struct {
 	hiddenQuery []string
 	secrets     secretSet
 	oauth       string
+	// lost is the last failure that leaves a mutation's outcome unknown; it
+	// outlives the resend after a 401.
+	lost *Error
 }
 
 func keyPath(name string) []PathSegment { return []PathSegment{name} }

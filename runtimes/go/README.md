@@ -169,8 +169,10 @@ Capacity remains occupied until actual HTTP/body-close/store work returns, even
 if a custom implementation ignores cancellation. Saturation refuses new work.
 These bounds are not a total heap, goroutine, disk or external-system ceiling;
 custom stores/transports must honor their own resource and settlement contracts.
-Client-credentials, device authorization and persistent/multi-account adapters
-retain their separate contracts. Removing secret references is not physical
+A client-credentials token response is capped at 1 MiB (1048576 decoded bytes),
+and a 401 from the API drops the cached client-credentials token it was sent
+with, so the next call fetches a new one. Device authorization and
+persistent/multi-account adapters retain their separate contracts. Removing secret references is not physical
 zeroization; never log raw attempt fields, callbacks or tokens.
 Code/refresh failures may name the six standard OAuth token-endpoint error codes;
 unknown provider error text and descriptions are excluded from diagnostics.

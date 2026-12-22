@@ -49,6 +49,14 @@ public sealed partial class ClientCore
             return new(session.Generation, session.Epoch);
         }
     }
+    private OAuthLogin OAuthLoginOf(string scheme)
+    {
+        lock (oauthLock)
+        {
+            var session = OAuthSessionLocked(scheme);
+            return new(session.Generation, session.Logins);
+        }
+    }
     private bool OAuthActiveLocked(string scheme, ulong generation)
     {
         var session = OAuthSessionLocked(scheme);
@@ -304,7 +312,9 @@ public sealed partial class ClientCore
                 {
                     if (!AuthorizationLiveLocked(pending)) return false;
                     committed = OAuthMutateLocked(scheme);
-                    return committed is not null;
+                    if (committed is null) return false;
+                    OAuthSessionLocked(scheme).Logins++;
+                    return true;
                 }
             });
             if (!changed || committed is not ulong epoch || ct.IsCancellationRequested || !AuthorizationCurrent(pending)

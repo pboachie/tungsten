@@ -500,10 +500,18 @@ func encodeBody(d *BodyDescriptor, v any, has bool, redact func(any) any) (encod
 			return encodedBody{}, err
 		}
 		parts := make([]string, len(pairs))
+		// The shown body holds every value sent: a repeated key is an array.
 		raw := NewObject()
 		for i, p := range pairs {
 			parts[i] = encodeFormComponent(p.k) + "=" + encodeFormComponent(p.v)
-			raw.Set(p.k, p.v)
+			switch known := raw.vals[p.k].(type) {
+			case nil:
+				raw.Set(p.k, p.v)
+			case []any:
+				raw.Set(p.k, append(known, p.v))
+			default:
+				raw.Set(p.k, []any{known, p.v})
+			}
 		}
 		text := strings.Join(parts, "&")
 		return encodedBody{payload: payload{bytes: []byte(text)}, contentType: media, display: redact(raw), hashed: []byte(text), hasHash: true}, nil

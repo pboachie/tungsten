@@ -216,8 +216,10 @@ traversal and temporary allocations remain cooperative and are not a whole-heap
 or whole-descriptor bound.
 Authorization-code and refresh responses default to 64 KiB. Set
 `ClientOptions.maxOAuthTokenResponseBytes` to a positive integer up to 1 MiB for
-larger providers. This does not change the separate client-credentials response
-budget. Custom stored token strings are independently bounded by that response
+larger providers. A client-credentials token response has a fixed limit of 1 MiB
+(1,048,576 bytes); a larger one fails with `AUTH_FAILED`. A 401 to a request sent
+with a cached client-credentials token drops that token, so the next call fetches
+a new one; the refused request is not sent again. Custom stored token strings are independently bounded by that response
 cap; limits bound accepted data rather than total parser/HTTP/runtime heap usage.
 
 In unreleased 0.2.0, ordinary buffered responses default to **4 MiB (4,194,304 bytes) per response**.

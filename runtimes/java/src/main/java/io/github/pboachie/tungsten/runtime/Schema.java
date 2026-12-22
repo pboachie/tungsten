@@ -301,18 +301,20 @@ public final class Schema {
     }
 
     /**
-     * Rewrites the ECMAScript u-flag escape {@code \\u{XXXX}} (one to six hex digits, at most 10FFFF) to
-     * java.util.regex's {@code \\x{XXXX}}, in and out of classes. An escaped backslash, native
-     * {@code \\Q...\\E} quoted text and any other escape are copied unchanged; a malformed or out-of-range
-     * {@code \\u{...}} is left alone, so it fails to compile and is reported as unchecked. Each candidate needs
-     * at most seven characters of lookahead (six digits and the closing brace).
+     * Rewrites what ECMAScript writes differently: {@code $} outside a class to {@code \\z}, as java.util.regex
+     * lets {@code $} match before a final line terminator too, and the u-flag escape {@code \\u{XXXX}} (one to
+     * six hex digits, at most 10FFFF) to java.util.regex's {@code \\x{XXXX}}, in and out of classes. An escaped
+     * backslash, native {@code \\Q...\\E} quoted text and any other escape are copied unchanged; a malformed or
+     * out-of-range {@code \\u{...}} is left alone, so it fails to compile and is reported as unchecked. Each
+     * candidate needs at most seven characters of lookahead (six digits and the closing brace).
      */
-    static String codePointEscapes(String source) {
-        if (!source.contains("\\u{")) {
+    static String translate(String source) {
+        if (!source.contains("\\u{") && source.indexOf('$') < 0) {
             return source;
         }
         StringBuilder out = new StringBuilder(source.length());
         boolean quoted = false;
+        int depth = 0; // java.util.regex nests classes
         for (int i = 0; i < source.length(); i++) {
             char c = source.charAt(i);
             if (quoted) {
@@ -325,7 +327,23 @@ public final class Schema {
                 continue;
             }
             if (c != '\\' || i + 1 >= source.length()) {
+                if (c == '$' && depth == 0) {
+                    out.append("\\z");
+                    continue;
+                }
                 out.append(c);
+                if (c == '[') {
+                    depth++;
+                    // A leading `^` negates and a `]` right after the opening is a member.
+                    for (String member : new String[] {"^", "]"}) {
+                        if (source.startsWith(member, i + 1)) {
+                            out.append(member);
+                            i++;
+                        }
+                    }
+                } else if (c == ']' && depth > 0) {
+                    depth--;
+                }
                 continue;
             }
             if (source.charAt(i + 1) == 'Q') {
@@ -368,7 +386,7 @@ public final class Schema {
             return p;
         }
         try {
-            p = Pattern.compile(codePointEscapes(pattern));
+            p = Pattern.compile(translate(pattern));
         } catch (PatternSyntaxException e) {
             BAD_PATTERNS.put(pattern, "it is not a regular expression this runtime can compile (java.util.regex: "
                     + e.getDescription() + ")");

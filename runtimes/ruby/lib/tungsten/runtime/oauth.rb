@@ -297,7 +297,8 @@ module Tungsten
           named = known.include?(code) ? " (#{code})" : ""
           return [nil, TokenFailure.new(
             "The OAuth token endpoint refused the request#{named}; check client configuration and begin a new authorization if needed.",
-            out.status.between?(400, 499)
+            # A timeout, an early request or a rate limit says nothing about the grant.
+            out.status.between?(400, 499) && ![408, 425, 429].include?(out.status)
           )]
         end
         text = ->(path) { Util.get_path_str(decoded.value, path).then { |v| v.is_a?(String) ? v : "" } }
@@ -317,13 +318,16 @@ module Tungsten
         [nil, TokenFailure.new("The OAuth token request could not complete; check local configuration and begin a new authorization if needed.", false)]
       end
 
+      # The most decoded bytes a client-credentials token response may have.
+      MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES = 1_048_576
+
       # An OAuth2 client-credentials token, fetched once per scheme and
       # cached until 30 s before it expires (one request at a time).
       def client_credentials_token(sat)
         return [nil, INSECURE_HTTP_AUTH] if insecure_http?(sat.token_url)
         @cc_lock.synchronize do
           real_now = (Time.now.to_f * 1000).to_i
-          cached = @cc_tokens[sat.name]
+          cached = @lock.synchronize { @cc_tokens[sat.name] }
           return [cached[:token], nil] if cached && cached[:expires_at] > real_now + 30_000
 
           form = ["grant_type=client_credentials"]
@@ -331,7 +335,11 @@ module Tungsten
           basic = Base64.strict_encode64("#{Serialize.encode_component(sat.client_id)}:#{Serialize.encode_component(sat.client_secret)}")
           headers = [["Content-Type", "application/x-www-form-urlencoded"], ["Accept", "application/json"], ["Authorization", "Basic #{basic}"]]
           body = Serialize::Encoded.new(empty: false, bytes: form.join("&").b, parts: nil, content_type: nil, display: nil, hashed: nil)
-          out = Transport.attempt(url: sat.token_url, method: "POST", headers: headers, body: body, timeout_ms: token_timeout_ms)
+          out = Transport.attempt(url: sat.token_url, method: "POST", headers: headers, body: body, timeout_ms: token_timeout_ms,
+                                  max_response_bytes: MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES)
+          if out.body_failure == "oversized"
+            return [nil, "The OAuth2 token endpoint for #{sat.name} returned a response larger than #{MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES} bytes."]
+          end
           unless out.kind == :response && out.body
             return [nil, "The OAuth2 token endpoint for #{sat.name} could not be reached; check network access and the token URL."]
           end
@@ -346,9 +354,15 @@ module Tungsten
           lifetime = 3_600_000
           e = Util.get_path_str(decoded.value, "expires_in")
           lifetime = [(e * 1000).to_i, 0].max if e.is_a?(Numeric) && e.finite?
-          @cc_tokens[sat.name] = { token: token, expires_at: real_now + lifetime }
+          @lock.synchronize { @cc_tokens[sat.name] = { token: token, expires_at: real_now + lifetime } }
           [token, nil]
         end
+      end
+
+      # Forget the cached client-credentials token a 401 answered, so that the
+      # next call fetches one; a newer token stays.
+      def drop_rejected_token(authorization)
+        @lock.synchronize { @cc_tokens.delete_if { |_, cached| authorization == "Bearer #{cached[:token]}" } }
       end
 
       def oauth_operation(scheme, helper) = "oauth.#{scheme}.#{helper}"

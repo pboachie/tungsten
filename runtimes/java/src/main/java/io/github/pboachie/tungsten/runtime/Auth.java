@@ -3,7 +3,6 @@ package io.github.pboachie.tungsten.runtime;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -56,7 +55,9 @@ final class Auth {
     private final ClientCore core;
     final OAuthSessions sessions;
     private final java.util.concurrent.locks.ReentrantLock ccLock = new java.util.concurrent.locks.ReentrantLock();
-    private final Map<String, Cached> ccTokens = new HashMap<>();
+    private final Map<String, Cached> ccTokens = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The most decoded bytes a client-credentials token response may have. */
+    private static final long MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES = 1_048_576;
 
     private record Cached(String token, long expiresAt) {}
 
@@ -610,7 +611,7 @@ final class Auth {
                 named = " (" + err + ")";
             }
             return new TokenResult(null, new Failure("The OAuth2 token endpoint for " + scheme + " answered HTTP " + out.status + named
-                    + "; check the code or refresh token, client credentials and redirect URI.", out.status >= 400 && out.status < 500));
+                    + "; check the code or refresh token, client credentials and redirect URI.", refreshRejected(out.status)));
         }
         String access = stringAt(body, "access_token");
         if (access.isEmpty()) {
@@ -630,6 +631,20 @@ final class Auth {
         if (System.nanoTime() - started >= timeout) return tokenJobFailure();
         return new TokenResult(new TokenStore.StoredToken(access, refresh == null || refresh.isEmpty() ? null : refresh, expires,
                 type.isEmpty() ? null : type, scope.isEmpty() ? null : scope), null);
+    }
+
+    /** Whether a status refuses the grant; a timeout, an early request or a rate limit says nothing about it. */
+    private static boolean refreshRejected(int status) {
+        return status >= 400 && status < 500 && status != 408 && status != 425 && status != 429;
+    }
+
+    /** Forgets the cached client-credentials token a 401 answered, so the next call fetches one; a newer one stays. */
+    void dropRejectedToken(List<Serialize.Header> sent) {
+        for (Serialize.Header h : sent) {
+            if (h.name().equalsIgnoreCase("authorization")) {
+                ccTokens.values().removeIf(cached -> h.value().equals("Bearer " + cached.token()));
+            }
+        }
     }
 
     /** An OAuth2 client-credentials token, fetched once and cached (single flight). */
@@ -666,7 +681,12 @@ final class Auth {
                     new Serialize.Header("Accept", "application/json", false),
                     new Serialize.Header("Authorization", "Basic " + basic, true));
             Transport.Outcome out = Transport.attempt(core.http, new Transport.Request(s.tokenUrl, "POST", headers,
-                    Serialize.Payload.of(Text.utf8(String.join("&", form))), tokenTimeout(), false, null));
+                    Serialize.Payload.of(Text.utf8(String.join("&", form))), tokenTimeout(), false, null,
+                    MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES));
+            if ("oversized".equals(out.bodyFailure)) {
+                return Token.failed("The OAuth2 token endpoint for " + s.name + " returned a response larger than "
+                        + MAX_CLIENT_CREDENTIALS_RESPONSE_BYTES + " bytes.");
+            }
             if (out.kind != Transport.Kind.RESPONSE || !out.bodyOk) {
                 return Token.failed("The OAuth2 token endpoint for " + s.name + " could not be reached; check network access and the token URL.");
             }

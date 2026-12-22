@@ -153,10 +153,13 @@ internal static class OAuthAttemptRules
 }
 
 internal readonly record struct OAuthVersion(ulong Generation, ulong Epoch);
+/// <summary>What a logout or a new login changes and a refresh does not.</summary>
+internal readonly record struct OAuthLogin(ulong Generation, ulong Logins);
 internal sealed class OAuthSessionState
 {
     internal ulong Generation;
     internal ulong Epoch;
+    internal ulong Logins;
     internal int LoggingOut;
     internal bool Closed;
 }

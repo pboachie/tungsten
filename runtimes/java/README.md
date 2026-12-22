@@ -140,7 +140,8 @@ more. Custom transports must stream nonempty bodies and honor cancellation;
 their own buffering, decoding and settlement behavior need separate qualification.
 
 Schema `min_length`/`max_length` count Unicode code points (a surrogate pair is one, a lone
-surrogate is one), as JSON Schema does. A schema `pattern` is a `java.util.regex` expression. One
+surrogate is one), as JSON Schema does. A schema `pattern` is a `java.util.regex` expression, except that
+`$` matches only at the end of the value, as in ECMAScript, not before a final line terminator. One
 Java cannot compile is accepted and reported through `onDiagnostic` as `PATTERN_UNCHECKED` (path,
 pattern and reason, never the value; once per path and pattern per call). So is a value longer than
 65,536 characters, a match that runs over one second, and a match that overflows the stack
@@ -226,7 +227,11 @@ token-job timeout. A custom socket/store can ignore cancellation and keep the
 synchronous call blocked; it cannot obtain a late managed commit. A store that
 committed before the deadline and then held its return can cause a failed result
 with a committed token; this is not a rollback guarantee. Ordinary requests and
-client-credentials transport semantics are separate from this OAuth-owned fence.
+client-credentials requests are separate from this OAuth-owned fence. A
+client-credentials token response has a fixed limit of 1 MiB (1,048,576 bytes); a
+larger one fails with `AUTH_FAILED`. A 401 to a request sent with a cached
+client-credentials token drops that token, so the next call fetches a new one; the
+refused request is not sent again.
 
 Migrate primitive callers deliberately to `lowLevelAuthorizationUrl(...)` and
 `lowLevelExchangeCode(...)` only when the application owns PKCE, state, issuer,

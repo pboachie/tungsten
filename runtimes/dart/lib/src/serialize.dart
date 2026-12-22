@@ -368,7 +368,15 @@ abstract final class _Serialize {
           for (final (k, v) in list)
             '${encodeFormComponent(k)}=${encodeFormComponent(v)}',
         ].join('&');
-        final shown = <String, Object?>{for (final (k, v) in list) k: v};
+        // A repeated key is shown as an array of every value sent.
+        final shown = <String, Object?>{};
+        for (final (k, v) in list) {
+          shown[k] = switch (shown[k]) {
+            null => v,
+            final List<Object?> all => [...all, v],
+            final first => [first, v],
+          };
+        }
         final bytes = utf8.encode(text);
         return _Encoded(
           empty: false,

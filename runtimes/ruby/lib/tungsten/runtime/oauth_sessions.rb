@@ -12,6 +12,13 @@ module Tungsten
       MISSING = "No OAuth2 token is stored; begin authorization_url(), then complete exchange_code() with its handle, full callback URL and owning session binding."
       LOGOUT_REFUSAL = "Local OAuth work was fenced, but credential removal did not complete. Check the token store and retry logout before using stored credentials."
 
+      # How often one acquisition reads the store again because another
+      # caller's refresh committed first.
+      MAX_REREADS = 8
+
+      # A refresh of the same login replaced the token before it was handed out.
+      class Superseded < StandardError; end
+
       def initialize(core)
         @core = core
         @lock = Mutex.new
@@ -29,7 +36,7 @@ module Tungsten
           next unless scheme.is_a?(Hash) && scheme["kind"] == "oauth2" && scheme["authorization_code"]
           name = budget.text(scheme["name"])
           OAuthInputs.require_valid(!name.empty? && @sessions.length < OAuthInputs::CAPACITY && !@sessions.key?(name))
-          @sessions[name] = { generation: 0, epoch: 0, logging_out: false, selected: true }
+          @sessions[name] = { generation: 0, epoch: 0, logins: 0, logging_out: false, selected: true }
         end
       rescue StandardError
         @sessions.clear
@@ -60,7 +67,17 @@ module Tungsten
 
       def timely?(job) = clock < job[:deadline]
 
-      def owner(scheme)
+      # What a logout or a new login changes and a refresh does not.
+      def login(scheme)
+        @lock.synchronize { @sessions[scheme]&.values_at(:generation, :logins) }
+      end
+
+      def fence(scheme, job, version)
+        OAuthInputs.require_valid(timely?(job))
+        raise Superseded unless current?(scheme, version, selected: true)
+      end
+
+      def owner(scheme, deadline = nil)
         duration = @core.timeout_ms
         OAuthInputs.require_valid(OAuthInputs.safe_integer?(duration))
         started = clock
@@ -68,7 +85,7 @@ module Tungsten
           version = version_locked(scheme)
           OAuthInputs.require_valid(version && current_locked?(scheme, version) && @owners < OAuthInputs::CAPACITY)
           @owners += 1
-          { version: version, deadline: started + duration }
+          { version: version, deadline: deadline || (started + duration) }
         end
       end
 
@@ -319,6 +336,7 @@ module Tungsten
             if configured && at < job[:deadline] && attempt && !attempt[:invalid] && at < attempt[:expires] &&
                state[:generation] == attempt[:generation] && !state[:logging_out]
               state[:epoch] += 1
+              state[:logins] += 1
               committed = version_locked(scheme)
               true
             else
@@ -414,26 +432,43 @@ module Tungsten
 
       # Returns the stored record as well as the access token, so explicit
       # refresh never performs a second unowned custom-store read.
+      #
+      # No token was handed out yet, so an ordinary acquisition that only a
+      # refresh of the same login overtook reads the store again within its
+      # deadline; a logout or a new login refuses it.
       def token(scheme, force, rejected: nil)
+        origin = login(scheme)
+        deadline = nil
+        reads = 0
+        loop do
+          stored, problem, deadline = acquire(scheme, force, rejected, deadline)
+          reads += 1
+          return [stored, problem] if deadline.nil? || force || reads > MAX_REREADS || login(scheme) != origin
+        end
+      end
+
+      # [token, failure], and the work's deadline when a refresh overtook it.
+      def acquire(scheme, force, rejected, deadline)
         job = nil
         flight = nil
         leader = false
         key = nil
         scheme = OAuthInputs.text(scheme, OAuthInputs::INPUT_BYTES)
-        job = owner(scheme) # Charge before custom configuration, Get and Now.
+        job = owner(scheme, deadline) # Charge before custom configuration, Get and Now.
         OAuthInputs.require_valid(capable? && OAuthInputs.safe_integer?(@core.max_oauth_token_response_bytes))
         config = configuration(scheme, OAuthInputs::Budget.new)
         capture = { configuration: config }.freeze
-        OAuthInputs.require_valid(timely?(job) && current?(scheme, job[:version], selected: true))
+        fence(scheme, job, job[:version])
         stored = snapshot_token(@core.token_store.get(scheme))
-        OAuthInputs.require_valid(timely?(job) && current?(scheme, job[:version], selected: true))
+        fence(scheme, job, job[:version])
         return [nil, ClientCore::TokenFailure.new(MISSING, false)] unless stored
         fresh = stored.expires_at.nil? || stored.expires_at > @core.send(:now) + EXPIRY_SKEW_MS
-        OAuthInputs.require_valid(timely?(job) && current?(scheme, job[:version], selected: true))
+        fence(scheme, job, job[:version])
         return [stored, nil] if (!force && fresh) || (rejected && stored.access_token != rejected)
         OAuthInputs.require_valid(stored.refresh_token && !stored.refresh_token.empty?)
         @lock.synchronize do
-          OAuthInputs.require_valid(current_locked?(scheme, job[:version], selected: true))
+          raise Superseded unless current_locked?(scheme, job[:version], selected: true)
+
           key = [scheme, *job[:version]].freeze
           flight = @flights[key]
           unless flight
@@ -451,18 +486,23 @@ module Tungsten
         end
         unless leader
           result = flight[:result]
+          # Only a completed refresh can be superseded; a failed one is final.
+          fence(scheme, job, result[:version]) if result[:stored]
           OAuthInputs.require_valid(timely?(job) && current?(scheme, result[:version], selected: true))
           return [result[:stored], result[:failure]]
         end
         result = refresh(scheme, capture, stored, job)
         in_time = timely?(job)
         @lock.synchronize do
-          OAuthInputs.require_valid(!result[:stored] || (in_time && current_locked?(scheme, result[:version], selected: true)))
+          OAuthInputs.require_valid(!result[:stored] || in_time)
           flight[:result] = result
           flight[:done] = true
           @condition.broadcast
         end
+        fence(scheme, job, result[:version]) if result[:stored]
         [result[:stored], result[:failure]]
+      rescue Superseded
+        [nil, failure, job[:deadline]]
       rescue StandardError
         [nil, failure]
       ensure

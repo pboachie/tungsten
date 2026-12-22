@@ -225,6 +225,11 @@ module Tungsten
         out
       end
 
+      # The form fields as shown: every value sent, a repeated key as an array.
+      def form_display(pairs)
+        pairs.group_by(&:first).transform_values { |list| list.length == 1 ? list[0][1] : list.map(&:last) }
+      end
+
       # Encode a body per its descriptor; a SerializationError when the value
       # does not fit. `redact` renders the shown body.
       def encode_body(desc, value, redact)
@@ -238,7 +243,7 @@ module Tungsten
           return pairs if pairs.is_a?(SerializationError)
 
           text = pairs.map { |k, v| "#{encode_form_component(k)}=#{encode_form_component(v)}" }.join("&")
-          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: redact.call(pairs.to_h),
+          Encoded.new(empty: false, bytes: text.b, parts: nil, content_type: media, display: redact.call(form_display(pairs)),
                       hashed: text.b)
         when "multipart" then multipart(value, redact, desc.parts, desc.part_headers)
         when "bytes"
